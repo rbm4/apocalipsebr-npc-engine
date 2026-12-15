@@ -12,9 +12,12 @@ import cloud.apocalipse.pz.npc.world.WorldBootstrap;
 import cloud.apocalipse.pz.npc.world.WorldStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import zombie.core.Core;
+import zombie.core.network.ByteBufferReader;
 import zombie.core.secure.PZcrypt;
 import zombie.network.PacketTypes.PacketType;
 import zombie.network.ServerWorldDatabase;
@@ -38,6 +41,8 @@ public final class LoginSession {
     private CharacterAdmission character;
     private WorldStream world;
     private WalkingSession walking;
+    private CoexistenceSession coexistence;
+    private ByteBuffer pendingZombieList;
     private boolean reloadingCenter;
 
     public LoginSession(ConnectionConfig config, ModCatalog mods, AtomicBoolean stopping, Goal goal) {
@@ -51,6 +56,7 @@ public final class LoginSession {
     }
 
     public int run() throws IOException, InterruptedException {
+        Throwable failure = null;
         try (var transport = new RakNetTransport(config.localPort())) {
             event("PEER_READY");
             int status = transport.connect(config.host(), config.port(), config.serverPassword());
@@ -85,6 +91,9 @@ public final class LoginSession {
                         hold();
                     }
                 }
+                if (coexistence != null) {
+                    coexistence.tick(transport);
+                }
                 var frame = transport.poll();
                 if (frame == null) {
                     Thread.sleep(2);
@@ -98,15 +107,17 @@ public final class LoginSession {
             transport.disconnect();
             event("STOPPED");
             return 1;
+        } catch (IOException | InterruptedException | RuntimeException | LinkageError error) {
+            failure = error;
+            throw error;
         } finally {
-            try {
-                if (walking != null) {
-                    walking.close();
+            try (var window = world; var actor = walking; var entities = coexistence) {
+                // The session's resources were acquired as the handshake advanced.
+            } catch (RuntimeException | LinkageError cleanup) {
+                if (failure == null) {
+                    throw cleanup;
                 }
-            } finally {
-                if (world != null) {
-                    world.close();
-                }
+                failure.addSuppressed(cleanup);
             }
         }
     }
@@ -169,6 +180,20 @@ public final class LoginSession {
         if (type == PacketType.Kicked) {
             return fail(stage == Stage.ADMITTING_CHARACTER ? "CHARACTER_REJECTED" : "SERVER_KICKED", "server-kick");
         }
+        if (type == PacketType.ZombieList && coexistence == null && goal.streamsWorld()) {
+            var count = payload.bb.getShort(payload.position());
+            if (count < 0 || Short.BYTES * (count + 1) != payload.remaining()) {
+                throw new IOException("Invalid early zombie authorization list");
+            }
+            if (goal == Goal.COEXIST) {
+                byte[] copy = new byte[payload.remaining()];
+                payload.bb.get(copy);
+                pendingZombieList = ByteBuffer.wrap(copy);
+            } else if (count > 0) {
+                return fail("ZOMBIE_AUTHORITY_UNSUPPORTED", "run-coexist");
+            }
+            return null;
+        }
         if (type == PacketType.RequestData && stage == Stage.AUTHENTICATING) {
             var update = details.receive(payload);
             if (update.acknowledge()) {
@@ -181,7 +206,7 @@ public final class LoginSession {
                     var ordered = mods.resolve(requiredIds);
                     event("CONTENT_RESOLVED", Integer.toString(ordered.size()));
                     if (goal != Goal.CONNECTION) {
-                        HeadlessContent.load(config.cache(), ordered);
+                        HeadlessContent.load(config.cache(), ordered, goal == Goal.COEXIST);
                         event("MODS_LOADED", Integer.toString(ordered.size()));
                         if (goal.streamsWorld()) {
                             WorldBootstrap.readServerWorld(update.details());
@@ -231,7 +256,8 @@ public final class LoginSession {
             }
             event("CONTENT_VALIDATED");
             if (goal == Goal.CHARACTER || goal.streamsWorld()) {
-                character = new CharacterAdmission(config.username(), queueGrantedAt, goal.streamsWorld(), goal == Goal.WALK);
+                character = new CharacterAdmission(config.username(), queueGrantedAt, goal.streamsWorld(),
+                        goal == Goal.WALK || goal == Goal.COEXIST);
                 character.start(transport);
                 stage = Stage.ADMITTING_CHARACTER;
                 deadline = System.nanoTime() + config.timeout().toNanos();
@@ -254,10 +280,26 @@ public final class LoginSession {
                         walking = new WalkingSession(world.cell(), config.username(), character.spawn(), character.profile(), config.walkTarget());
                         stage = Stage.WALKING;
                         deadline = System.nanoTime() + config.timeout().toNanos();
+                    } else if (goal == Goal.COEXIST) {
+                        walking = new WalkingSession(world.cell(), config.username(), character.spawn(), character.profile(), null);
+                        coexistence = new CoexistenceSession(world, walking, transport);
+                        if (pendingZombieList != null) {
+                            coexistence.receive(PacketType.ZombieList, new ByteBufferReader(pendingZombieList));
+                            pendingZombieList = null;
+                        }
+                        hold();
                     } else {
                         hold();
                     }
                 }
+            }
+        }
+        if (coexistence != null) {
+            coexistence.receive(type, payload);
+            if (coexistence.dead()) {
+                transport.disconnect();
+                event("DISCONNECTED");
+                return 0;
             }
         }
         if (type == PacketType.Teleport && walking != null && walking.receiveCorrection(transport, payload)
@@ -270,7 +312,7 @@ public final class LoginSession {
             prediction.parse(payload, null);
             event("PLAYER_UPDATE_OBSERVED", id + " " + prediction.x + " " + prediction.y + " " + prediction.z);
         }
-        if (character != null && (stage == Stage.ADMITTING_CHARACTER || stage == Stage.HOLDING)) {
+        if (character != null && (stage == Stage.ADMITTING_CHARACTER || stage == Stage.HOLDING && coexistence == null)) {
             switch (character.receive(transport, type, payload)) {
                 case ADVANCED -> deadline = System.nanoTime() + config.timeout().toNanos();
                 case ADMITTED -> {
@@ -279,7 +321,7 @@ public final class LoginSession {
                         int x = (int) Math.floor(spawn.x());
                         int y = (int) Math.floor(spawn.y());
                         event("WORLD_SPAWN", x + " " + y);
-                        world = new WorldStream(x, y);
+                        world = new WorldStream(x, y, goal == Goal.COEXIST);
                         stage = Stage.STREAMING_WORLD;
                         deadline = System.nanoTime() + config.timeout().toNanos();
                     } else {
@@ -294,7 +336,8 @@ public final class LoginSession {
 
     private void hold() {
         stage = Stage.HOLDING;
-        deadline = System.nanoTime() + config.hold().toNanos();
+        Duration duration = goal == Goal.COEXIST && config.hold().isZero() ? Duration.ofSeconds(60) : config.hold();
+        deadline = System.nanoTime() + duration.toNanos();
     }
 
     public static void event(String event, String... details) {
@@ -307,9 +350,9 @@ public final class LoginSession {
     }
 
     public enum Goal {
-        CONNECTION, CONTENT, CHARACTER, WORLD, WALK;
+        CONNECTION, CONTENT, CHARACTER, WORLD, WALK, COEXIST;
 
-        public boolean streamsWorld() { return this == WORLD || this == WALK; }
+        public boolean streamsWorld() { return this == WORLD || this == WALK || this == COEXIST; }
     }
 
     private enum Stage { CONNECTING, AUTHENTICATING, WAITING_FOR_QUEUE, VALIDATING_CONTENT, ADMITTING_CHARACTER, STREAMING_WORLD, WALKING, HOLDING }

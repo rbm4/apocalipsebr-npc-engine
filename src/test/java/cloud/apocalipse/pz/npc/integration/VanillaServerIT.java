@@ -25,12 +25,72 @@ import org.junit.jupiter.api.Test;
 class VanillaServerIT {
     private static final Duration BOOT = Duration.ofMinutes(4);
     private static final Duration SESSION = Duration.ofSeconds(40);
+    private static final Duration COEXIST_BOOT = Duration.ofSeconds(100);
     private static final String ACCOUNT = "npcfixture";
     private static final String OBSERVER = "npcobserver";
     private static final String REQUIRED_MOD = "npc-fixture-mod";
     private final String password = UUID.randomUUID().toString();
     private final String wrongPassword = UUID.randomUUID().toString();
     private final String adminPassword = UUID.randomUUID().toString();
+
+    @Test
+    void simulatesDelegatedZombie() throws Exception {
+        try (var fixture = startFixture(true, "11417,6877,0", false, true);
+             var bot = fixture.runBot("coexist", "zombie-owner", fixture.port, password, 95,
+                     fixture.run.resolve("server-cache/mods"))) {
+            bot.await("NPC_EVENT COEXIST_READY", COEXIST_BOOT);
+            String id = fixture.spawnZombie();
+            bot.await("NPC_EVENT ZOMBIE_ASSIGNED " + id + "\n", SESSION);
+            bot.await("NPC_EVENT ZOMBIE_SIMULATED " + id + " ", SESSION);
+            bot.await("NPC_EVENT ZOMBIE_MOVED ", SESSION);
+            fixture.server.command("quit");
+            bot.await("NPC_EVENT CONNECTION_LOST", Duration.ofSeconds(70));
+            bot.await("NPC_EVENT ZOMBIE_DROPPED " + id + "\n", SESSION);
+            assertNotEquals(0, bot.exit(SESSION));
+        }
+    }
+
+    @Test
+    void handsOffZombieAndReassignsItAfterOwnerDisconnect() throws Exception {
+        try (var fixture = startFixture(true, "11417,6877,0", false, true)) {
+            fixture.provision(OBSERVER);
+            Path mods = fixture.run.resolve("server-cache/mods");
+            try (var observer = fixture.runBotAs("coexist", "handoff-observer", fixture.port, OBSERVER, password, 120, mods)) {
+                observer.await("NPC_EVENT COEXIST_READY", COEXIST_BOOT);
+                try (var bot = fixture.runBot("coexist", "handoff-bot", fixture.port, password, 120, mods)) {
+                    bot.await("NPC_EVENT COEXIST_READY", COEXIST_BOOT);
+                    String id = fixture.spawnZombie();
+                    bot.await("NPC_EVENT ZOMBIE_SIMULATED " + id + " ", SESSION);
+                    fixture.zombieCommand("target", OBSERVER);
+                    bot.await("NPC_EVENT ZOMBIE_RELEASED " + id + "\n", SESSION);
+                    observer.await("NPC_EVENT ZOMBIE_SIMULATED " + id + " ", SESSION);
+                    fixture.zombieCommand("target", ACCOUNT);
+                    observer.await("NPC_EVENT ZOMBIE_RELEASED " + id + "\n", SESSION);
+                    bot.awaitCount("NPC_EVENT ZOMBIE_SIMULATED " + id + " ", 2, SESSION);
+                    fixture.server.command("kickuser " + ACCOUNT + " -r fixture");
+                    bot.await("NPC_EVENT ZOMBIE_DROPPED " + id + "\n", SESSION);
+                    assertNotEquals(0, bot.exit(SESSION));
+                    fixture.awaitUserLog(ACCOUNT, "disconnected player", 1);
+                    observer.awaitCount("NPC_EVENT ZOMBIE_SIMULATED " + id + " ", 2, SESSION);
+                }
+            }
+        }
+    }
+
+    @Test
+    void appliesServerDamageAndDeath() throws Exception {
+        try (var fixture = startFixture(true, "11417,6877,0", false, true);
+             var bot = fixture.runBot("coexist", "injured-player", fixture.port, password, 95,
+                     fixture.run.resolve("server-cache/mods"))) {
+            bot.await("NPC_EVENT COEXIST_READY", COEXIST_BOOT);
+            fixture.zombieCommand("damage", ACCOUNT);
+            bot.await("NPC_EVENT PLAYER_DAMAGE 97.5\n", SESSION);
+            fixture.zombieCommand("die", ACCOUNT);
+            bot.await("NPC_EVENT PLAYER_DIED ", SESSION);
+            assertEquals(0, bot.exit(SESSION));
+            fixture.awaitUserLog(ACCOUNT, "disconnected player", 1);
+        }
+    }
 
     @Test
     void walksAndRelaysPositionToAnotherOrdinaryAccount() throws Exception {
@@ -216,6 +276,10 @@ class VanillaServerIT {
     }
 
     private Fixture startFixture(boolean modded, String spawn, boolean doorControl) throws Exception {
+        return startFixture(modded, spawn, doorControl, false);
+    }
+
+    private Fixture startFixture(boolean modded, String spawn, boolean doorControl, boolean zombieControl) throws Exception {
         Path output = Files.createDirectories(propertyPath("pz.it.output"));
         Path run = Files.createTempDirectory(output, modded ? "mod-required-" : "vanilla-");
         Path home = propertyPath("pz.it.home");
@@ -244,6 +308,38 @@ class VanillaServerIT {
                     print("NPC_FIXTURE_DOOR_TOGGLED " .. coordinates .. " " .. tostring(door:isOpen()))
                     """);
         }
+        if (zombieControl && modded) {
+            Path serverLua = Files.createDirectories(cache.resolve("mods/fixture/42/media/lua/server"));
+            Files.writeString(serverLua.resolve("NpcPhaseFive.lua"), """
+                    local trigger = getModFileReader("npc-fixture-mod", "phase5-command.txt")
+                    if not trigger then return end
+                    local action = trigger:readLine()
+                    local username = trigger:readLine()
+                    trigger:close()
+                    local players = getOnlinePlayers()
+                    local player
+                    for i = 0, players:size() - 1 do
+                        if players:get(i):getUsername() == username then player = players:get(i) end
+                    end
+                    assert(player)
+                    if action == "spawn" then
+                        local zombies = addZombiesInOutfit(11419, 6878, 0, 1, "Generic01", 0)
+                        NpcFixtureZombie = zombies:get(0)
+                        NpcFixtureZombie:setTarget(player)
+                        NpcFixtureZombie:pathToCharacter(player)
+                        print("NPC_FIXTURE_SPAWNED " .. NpcFixtureZombie:getOnlineID())
+                    elseif action == "target" then
+                        NpcFixtureZombie:setTarget(player)
+                        NpcFixtureZombie:setTargetSeenTime(0)
+                    elseif action == "damage" then
+                        local damage = player:getBodyDamage()
+                        damage:applyDamageFromWeapon(0, 25, 0, 2)
+                    elseif action == "die" then
+                        if NpcFixtureZombie then player:Kill(NpcFixtureZombie) end
+                        player:die()
+                    end
+                    """);
+        }
         Path settings = Files.createDirectories(cache.resolve("Server"));
         int port;
         int udpPort;
@@ -268,7 +364,9 @@ class VanillaServerIT {
                 UDPPort=%d
                 """.formatted(modded ? REQUIRED_MOD : "", spawn, port, udpPort));
         Files.writeString(settings.resolve("npc-fixture_SandboxVars.lua"),
-                "SandboxVars = { VERSION = 6, Zombies = 6, ZombieConfig = { PopulationMultiplier = 0 } }\n");
+                ("SandboxVars = { VERSION = 6, Zombies = %d, ZombieConfig = { PopulationMultiplier = 0, "
+                        + "PopulationStartMultiplier = 0, PopulationPeakMultiplier = 0 } }\n")
+                        .formatted(zombieControl ? 4 : 6));
         Files.writeString(run.resolve("runtime.txt"), "game.sha256=" + GameBuild.sha256(gameJar)
                 + "\njava=" + Runtime.version() + "\nmode=non-steam\nport=" + port + "\nudp.port=" + udpPort + "\n");
         var fixture = new Fixture(home, run, gameJar, artifact, port);
@@ -369,7 +467,7 @@ class VanillaServerIT {
             var settings = new java.util.HashMap<>(Map.of("NPC_HOST", "127.0.0.1", "NPC_PORT", "" + destination,
                     "NPC_USERNAME", username, "NPC_PASSWORD", accountPassword,
                     "NPC_CACHE_DIR", run.resolve(scenario + "-cache").toString(),
-                    "NPC_TIMEOUT_SECONDS", "stream-world".equals(action) || "join".equals(action) || "walk".equals(action) ? "35" : "12",
+                    "NPC_TIMEOUT_SECONDS", "connect".equals(action) || "validate-content".equals(action) ? "12" : "35",
                     "NPC_HOLD_SECONDS", "" + hold,
                     "NPC_RELOAD_CENTER", Boolean.toString("reload-chunks".equals(scenario)),
                     "NPC_MOD_ROOTS", Stream.of(modRoots).map(Path::toString).collect(Collectors.joining(SEP))));
@@ -380,6 +478,20 @@ class VanillaServerIT {
         private void provision(String username) throws Exception {
             server.command("adduser " + username + " " + password);
             server.await("User " + username + " created", SESSION);
+        }
+
+        private void zombieCommand(String action, String username) throws IOException {
+            Files.writeString(run.resolve("server-cache/mods/fixture/42/phase5-command.txt"), action + "\n" + username + "\n");
+            server.command("reloadlua NpcPhaseFive.lua");
+        }
+
+        private String spawnZombie() throws Exception {
+            zombieCommand("spawn", ACCOUNT);
+            String marker = "NPC_FIXTURE_SPAWNED ";
+            server.await(marker, SESSION);
+            return Files.readAllLines(server.log).stream().filter(line -> line.contains(marker))
+                    .map(line -> line.substring(line.lastIndexOf(marker) + marker.length()).strip())
+                    .findFirst().orElseThrow();
         }
 
         private void awaitUserLog(String username, String action, int count) throws Exception {
@@ -502,6 +614,18 @@ class VanillaServerIT {
                 Thread.sleep(100);
             }
             assertTrue(has(event), () -> "Missing " + event + " in " + log);
+        }
+
+        void awaitCount(String event, int count, Duration timeout) throws Exception {
+            long deadline = System.nanoTime() + timeout.toNanos();
+            while ((alive() || output.isAlive()) && System.nanoTime() < deadline) {
+                if (Files.isRegularFile(log) && Files.readAllLines(log).stream()
+                        .filter(line -> line.startsWith(event)).count() >= count) {
+                    return;
+                }
+                Thread.sleep(100);
+            }
+            fail("Missing occurrence " + count + " of " + event + " in " + log);
         }
 
         int exit(Duration timeout) throws InterruptedException {

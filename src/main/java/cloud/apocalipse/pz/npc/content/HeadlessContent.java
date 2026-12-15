@@ -30,6 +30,7 @@ import zombie.core.textures.TextureIDAssetManager;
 import zombie.debug.DebugLog;
 import zombie.iso.IsoWorld;
 import zombie.network.GameClient;
+import zombie.network.GameServer;
 import zombie.sandbox.CustomSandboxOptions;
 import zombie.scripting.ScriptManager;
 import zombie.scripting.objects.ModRegistries;
@@ -38,7 +39,7 @@ import zombie.scripting.objects.ModRegistries;
 public final class HeadlessContent {
     private HeadlessContent() { }
 
-    public static void load(Path cache, List<ModCatalog.Mod> mods) throws IOException {
+    public static void load(Path cache, List<ModCatalog.Mod> mods, boolean simulateZombies) throws IOException {
         if (!Files.isDirectory(Path.of("media/scripts")) || !Files.isDirectory(Path.of("media/lua"))) {
             throw new IOException("Start content loading from the matching game runtime directory");
         }
@@ -80,7 +81,18 @@ public final class HeadlessContent {
         TextureIDAssetManager.instance.create(TextureID.ASSET_TYPE, GameWindow.assetManagers);
         TextureAssetManager.instance.create(Texture.ASSET_TYPE, GameWindow.assetManagers);
         NinePatchTextureAssetManager.instance.create(NinePatchTexture.ASSET_TYPE, GameWindow.assetManagers);
-        ScriptManager.instance.Load();
+        if (simulateZombies) {
+            // The dedicated script loader avoids scheduling GPU icon uploads.
+            GameServer.server = true;
+            try {
+                ScriptManager.instance.Load();
+                HeadlessAnimation.load();
+            } finally {
+                GameServer.server = false;
+            }
+        } else {
+            ScriptManager.instance.Load();
+        }
         if (ScriptManager.instance.hasLoadErrors(true)) {
             throw new IOException("The game reported a critical script load error");
         }

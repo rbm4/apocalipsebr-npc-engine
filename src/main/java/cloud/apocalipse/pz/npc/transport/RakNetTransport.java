@@ -51,6 +51,10 @@ public final class RakNetTransport implements AutoCloseable {
         guid = connectionGuid;
     }
 
+    long guid() { return guid; }
+
+    RakNetPeerInterface peer() { return peer; }
+
     public boolean owns(Frame frame) {
         return guid != 0 && frame.guid() == guid;
     }
@@ -62,12 +66,15 @@ public final class RakNetTransport implements AutoCloseable {
             outgoing.putShort(type.getId());
             write.write(outgoing);
             outgoing.flip();
-            int status = peer.Send(outgoing.bb, type.packetPriority, type.packetReliability, type.orderingChannel, guid, false);
-            if (status <= 0) {
-                throw new IOException("RakNet could not send " + type.name());
-            }
+            sendNative(outgoing.bb, type.packetPriority, type.packetReliability, type.orderingChannel);
         } finally {
             Arrays.fill(outgoing.bb.array(), 0, outgoing.bb.limit(), (byte) 0);
+        }
+    }
+
+    void sendNative(ByteBuffer frame, int priority, int reliability, byte ordering) throws IOException {
+        if (guid == 0 || peer.Send(frame, priority, reliability, ordering, guid, false) <= 0) {
+            throw new IOException("RakNet could not send a game packet");
         }
     }
 

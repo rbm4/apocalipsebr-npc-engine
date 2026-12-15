@@ -14,6 +14,7 @@ import zombie.characters.IsoPlayer;
 import zombie.characters.NetworkPlayerVariables;
 import zombie.core.Core;
 import zombie.core.network.ByteBufferReader;
+import zombie.core.skinnedmodel.ModelManager;
 import zombie.core.skinnedmodel.population.BeardStyles;
 import zombie.core.skinnedmodel.population.HairStyles;
 import zombie.core.skinnedmodel.population.PopTemplateManager;
@@ -47,9 +48,11 @@ final class WalkingSession implements AutoCloseable {
         this.target = target;
         Core.soundDisabled = true;
         SoundManager.instance = new DummySoundManager();
-        HairStyles.init();
-        BeardStyles.init();
-        PopTemplateManager.instance.init();
+        if (!ModelManager.instance.isCreated()) {
+            HairStyles.init();
+            BeardStyles.init();
+            PopTemplateManager.instance.init();
+        }
         LuaEventManager.triggerEvent("OnGameBoot");
         actor = new IsoPlayer(cell);
         try {
@@ -66,7 +69,10 @@ final class WalkingSession implements AutoCloseable {
             GameClient.IDToPlayerMap.put(spawn.onlineId(), actor);
             from = tile(actor.getX(), actor.getY());
             update.player.set(actor);
-            LoginSession.event("WALK_STARTED", coordinates());
+            update.hitVehicleId.set(null);
+            if (target != null) {
+                LoginSession.event("WALK_STARTED", coordinates());
+            }
         } catch (IOException | RuntimeException error) {
             close();
             throw error;
@@ -74,6 +80,12 @@ final class WalkingSession implements AutoCloseable {
     }
 
     boolean finished() { return finished; }
+
+    IsoPlayer actor() { return actor; }
+
+    void publishStationary(RakNetTransport transport) throws IOException {
+        sendPosition(transport, false, 0);
+    }
 
     void tick(RakNetTransport transport) throws IOException {
         long now = System.nanoTime();
@@ -208,7 +220,7 @@ final class WalkingSession implements AutoCloseable {
             throw new IOException("Server sent a non-finite movement correction");
         }
         setPosition(x, y, z);
-        finish(transport, "WALK_CORRECTED");
+        finish(transport, target == null ? "PLAYER_CORRECTED" : "WALK_CORRECTED");
         return true;
     }
 

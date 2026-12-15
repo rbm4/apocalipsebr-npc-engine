@@ -14,7 +14,10 @@ import zombie.erosion.ErosionConfig;
 import zombie.erosion.ErosionGlobals;
 import zombie.globalObjects.CGlobalObjects;
 import zombie.iso.IsoCell;
+import zombie.iso.IsoChunk;
 import zombie.iso.IsoChunkMap;
+import zombie.iso.IsoMetaCell;
+import zombie.iso.IsoMetaGrid;
 import zombie.iso.IsoWorld;
 import zombie.iso.sprite.IsoSpriteManager;
 import zombie.iso.weather.fx.WeatherFxMask;
@@ -107,6 +110,38 @@ public final class WorldBootstrap {
         map.worldX = chunkX;
         map.worldY = chunkY;
         return cell;
+    }
+
+    /** Initializes bounded map metadata for collision and pathfinding over received chunks. */
+    public static IsoMetaGrid initializeStreamMetadata(List<IsoChunk> chunks) throws IOException {
+        var grid = IsoWorld.instance.getMetaGrid();
+        for (var chunk : chunks) {
+            int x = Math.floorDiv(chunk.wx, 32);
+            int y = Math.floorDiv(chunk.wy, 32);
+            grid.minX = Math.min(grid.minX, x);
+            grid.maxX = Math.max(grid.maxX, x);
+            grid.minY = Math.min(grid.minY, y);
+            grid.maxY = Math.max(grid.maxY, y);
+        }
+        int width = grid.maxX - grid.minX + 1;
+        int height = grid.maxY - grid.minY + 1;
+        if (width < 1 || width > 2 || height < 1 || height > 2) {
+            throw new IOException("Unexpected metadata bounds for the streamed chunk window");
+        }
+        try {
+            initializeMetaField(grid, "width", width);
+            initializeMetaField(grid, "height", height);
+            initializeMetaField(grid, "grid", new IsoMetaCell[width][height]);
+        } catch (ReflectiveOperationException error) {
+            throw new IOException("Cannot initialize native metadata for the streamed chunk window", error);
+        }
+        return grid;
+    }
+
+    private static void initializeMetaField(IsoMetaGrid grid, String name, Object value) throws ReflectiveOperationException {
+        var field = IsoMetaGrid.class.getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(grid, value);
     }
 
     private static void call(IsoWorld world, String method, Class<?>[] parameters, Object... args) throws IOException {

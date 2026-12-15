@@ -20,7 +20,7 @@ public final class Main {
     public static void main(String[] args) {
         try {
             if (args.length == 0 || "--help".equals(args[0])) {
-                System.out.println("Usage: build-info | check-content <mod-id[,mod-id...]> <mods-root>... | connect | validate-content | join | stream-world | walk");
+                System.out.println("Usage: build-info | check-content <mod-id[,mod-id...]> <mods-root>... | connect | validate-content | join | stream-world | walk | coexist");
                 return;
             }
             GameBuild build = GameBuild.verify();
@@ -36,16 +36,18 @@ public final class Main {
                     System.out.println("Resolved mods " + mods.stream().map(ModCatalog.Mod::id).toList());
                     System.out.println("Parsed definitions " + definitions.keySet().stream().sorted().toList());
                 }
-                case "connect", "validate-content", "join", "stream-world", "walk" -> {
+                case "connect", "validate-content", "join", "stream-world", "walk", "coexist" -> {
                     var goal = switch (args[0]) {
                         case "join" -> LoginSession.Goal.CHARACTER;
                         case "stream-world" -> LoginSession.Goal.WORLD;
                         case "walk" -> LoginSession.Goal.WALK;
+                        case "coexist" -> LoginSession.Goal.COEXIST;
                         case "validate-content" -> LoginSession.Goal.CONTENT;
                         default -> LoginSession.Goal.CONNECTION;
                     };
                     int status = connect(build, goal);
-                    if (status != 0) {
+                    // The game's asset loader owns non-daemon workers in the simulation process.
+                    if (status != 0 || goal == LoginSession.Goal.COEXIST) {
                         System.exit(status);
                     }
                 }
@@ -81,7 +83,11 @@ public final class Main {
             return new LoginSession(config, catalog, stopping, goal).run();
         } catch (IOException | IllegalArgumentException | LinkageError error) {
             LoginSession.event("FAILED", error.getClass().getSimpleName());
-            System.err.println(error.getMessage());
+            if (goal == LoginSession.Goal.COEXIST && !(error instanceof IllegalArgumentException)) {
+                error.printStackTrace(System.err);
+            } else {
+                System.err.println(error.getMessage());
+            }
             return 1;
         } catch (RuntimeException error) {
             LoginSession.event("FAILED", error.getClass().getSimpleName());

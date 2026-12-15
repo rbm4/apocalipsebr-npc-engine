@@ -13,7 +13,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
+import zombie.PersistentOutfits;
 import zombie.core.network.ByteBufferReader;
+import zombie.entity.GameEntityManager;
 import zombie.iso.IsoCell;
 import zombie.iso.IsoChunk;
 import zombie.iso.IsoChunkMap;
@@ -29,27 +31,35 @@ import zombie.network.packets.NotRequiredInZipPacket.Result;
 public final class WorldStream implements AutoCloseable {
     private static final int WIDTH = 8;
     private static final int MAX_EXPANDED = 8 * 1024 * 1024;
-    private static final int MAX_DEFERRED = 32;
+    private static final int MAX_IN_FLIGHT = 24;
     private static final int MAX_OBJECT_PAYLOAD = 64 * 1024;
 
     private final IsoCell cell;
     private final IsoChunkMap map;
     private final Position center;
+    private final boolean fullWindow;
     private final Map<Position, Transfer> window = new LinkedHashMap<>();
     private final List<Deferred> deferred = new ArrayList<>();
     private int nextId;
     private boolean ready;
 
-    public WorldStream(int tileX, int tileY) throws IOException {
+    public WorldStream(int tileX, int tileY, boolean fullWindow) throws IOException {
+        this.fullWindow = fullWindow;
         center = Position.atTile(tileX, tileY);
-        if (center.x() <= Short.MIN_VALUE || center.x() >= Short.MAX_VALUE || center.y() <= Short.MIN_VALUE || center.y() >= Short.MAX_VALUE) {
+        int radius = fullWindow ? IsoChunkMap.chunkGridWidth / 2 : 1;
+        if (center.x() < Short.MIN_VALUE + radius || center.x() > Short.MAX_VALUE - radius
+                || center.y() < Short.MIN_VALUE + radius || center.y() > Short.MAX_VALUE - radius) {
             throw new IOException("Character position is outside the chunk-state protocol range");
         }
         cell = WorldBootstrap.initialize(center.x(), center.y());
+        if (fullWindow) {
+            PersistentOutfits.instance.init();
+            GameEntityManager.Init(IsoWorld.getWorldVersion());
+        }
         map = cell.getChunkMap(0);
         window.put(center, new Transfer(center));
-        for (int dy = -1; dy <= 1; dy++) {
-            for (int dx = -1; dx <= 1; dx++) {
+        for (int dy = -radius; dy <= radius; dy++) {
+            for (int dx = -radius; dx <= radius; dx++) {
                 var position = new Position(center.x() + dx, center.y() + dy);
                 window.putIfAbsent(position, new Transfer(position));
             }
@@ -59,6 +69,10 @@ public final class WorldStream implements AutoCloseable {
     public boolean ready() { return ready; }
 
     public IsoCell cell() { return cell; }
+
+    public List<IsoChunk> loadedChunks() {
+        return window.values().stream().map(transfer -> transfer.chunk).filter(java.util.Objects::nonNull).toList();
+    }
 
     public void reloadCenter() throws IOException {
         unload(window.get(center).chunk);
@@ -72,6 +86,7 @@ public final class WorldStream implements AutoCloseable {
 
     public void tick(RakNetTransport transport) throws IOException {
         long now = System.nanoTime();
+        long slots = MAX_IN_FLIGHT - window.values().stream().filter(transfer -> transfer.wire.id() != 0).count();
         var requests = new ArrayList<Transfer>();
         for (var transfer : window.values()) {
             if (transfer.chunk != null || transfer.missing || !transfer.wire.due(now)) {
@@ -83,9 +98,11 @@ public final class WorldStream implements AutoCloseable {
                     packet.putInt(transfer.wire.id());
                 });
                 retry(transfer, "timeout");
-            } else {
+                slots++;
+            } else if (slots > 0) {
                 transfer.wire.start(++nextId, now);
                 requests.add(transfer);
+                slots--;
             }
         }
         if (!requests.isEmpty()) {
@@ -176,9 +193,15 @@ public final class WorldStream implements AutoCloseable {
                 return;
             }
             var chunk = new IsoChunk(cell);
+            chunk.assignLoadID();
             if (!chunk.LoadFromBuffer(position.x(), position.y(), buffer)) {
                 chunk.resetForStore();
-                retry(transfer, "native-decode");
+                if (Math.abs(position.x() - center.x()) <= 1 && Math.abs(position.y() - center.y()) <= 1) {
+                    retry(transfer, "native-decode");
+                } else if (!transfer.wire.retry(System.nanoTime())) {
+                    transfer.missing = true;
+                    LoginSession.event("CHUNK_UNAVAILABLE", position.x() + " " + position.y() + " native-decode");
+                }
                 return;
             }
             chunk.loadInWorldStreamerThread();
@@ -333,7 +356,7 @@ public final class WorldStream implements AutoCloseable {
     }
 
     private void defer(PacketType type, ByteBufferReader packet, int start) throws IOException {
-        if (deferred.size() == MAX_DEFERRED || packet.limit() - start > MAX_OBJECT_PAYLOAD) {
+        if (deferred.size() >= 32 + 2 * window.size() || packet.limit() - start > MAX_OBJECT_PAYLOAD) {
             throw new IOException("Too much object state arrived before its chunks were integrated");
         }
         byte[] data = new byte[packet.limit() - start];
@@ -353,6 +376,9 @@ public final class WorldStream implements AutoCloseable {
             window.clear();
         } finally {
             WorldReuserThread.instance.stop();
+            if (fullWindow) {
+                GameEntityManager.Reset();
+            }
             IsoWorld.instance.currentCell = null;
         }
     }

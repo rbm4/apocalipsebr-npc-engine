@@ -1,6 +1,6 @@
 # ApocalipseBR NPC Engine
 
-A standalone Java 25 client for Project Zomboid multiplayer account admission, character admission, and chunk streaming. It uses the original RakNet libraries in non-Steam mode. Project Zomboid and its native libraries are supplied by the local installation.
+A standalone Java 25 client for Project Zomboid multiplayer account admission, character admission, chunk streaming, and walking. It uses the original RakNet libraries in non-Steam mode. Project Zomboid and its native libraries are supplied by the local installation.
 
 ## Build against the installed game
 
@@ -38,10 +38,13 @@ On Windows use `;` between classpath entries and point `java.library.path` at th
 | `validate-content` | Native script registry and shared Lua load, then the server confirms matching Lua, script, and animation checksums. |
 | `join` | Content validation followed by admission of the primary character. The client loads an existing live profile or creates a default unemployed character if the slot is empty or the previous character died. The server chooses its spawn and assigns the online player ID. |
 | `stream-world` | Character admission followed by a 3×3 chunk window centered on the server-assigned spawn. The bot assembles and validates server chunks, then integrates native squares and objects into an `IsoCell`. |
+| `walk` | Stream the spawn window, restore the admitted native player, and walk to the tile specified by `NPC_WALK_TARGET=x,y`. |
 
 The content runtime stages the selected local mods in a fresh directory under `NPC_CACHE_DIR`. It runs shared Lua and includes the client and server Lua files in the native checksum. Client UI Lua and server Lua execution stay outside the headless runtime. A character admission result is available as `NPC_EVENT CHARACTER_ADMITTED <online-id>`.
 
 `stream-world` uses the server's world dictionary and the installed game's tile definitions. It reports native floor, wall, and door counts at `WORLD_READY` and applies incoming chunk object state and door changes during `NPC_HOLD_SECONDS`. Set `NPC_RELOAD_CENTER=true` to evict and request the center chunk again before the hold starts. The server's ordinary player-update timeout still applies during the hold. The cell supports native square and object lookups for this window. Room and zone metadata, local procedural generation, and gameplay simulation remain outside this milestone.
+
+`walk` routes within the loaded window on the player's current level and checks the game's square and object collision when planning and while moving. It sends native player updates as it walks. `WALK_ARRIVED`, `WALK_BLOCKED`, and `WALK_CORRECTED` each report the player position. An obstruction or server teleport ends the route. `NPC_HOLD_SECONDS` controls how long the client listens for updates after walking ends. Press Ctrl+C to cancel. Stairs, falling, dynamic actor collision, and streaming beyond the spawn window are outside this milestone.
 
 ## Test against a disposable vanilla server
 
@@ -51,4 +54,4 @@ mvn verify -Pserver-integration -Dpz.it.home=/absolute/path/to/full/dedicated-se
 
 The Windows defaults already select the local Project Zomboid installation. The Linux `pz.it.home` default is `/opt/pzserver`. An explicit `pz.game.jar` must point to the JAR matching the selected runtime's resources and natives.
 
-Failsafe starts a server and the packaged client as separate JVMs, provisions ordinary accounts in a disposable cache, and removes `DISPLAY` and `WAYLAND_DISPLAY` from both child environments. It verifies login, queue grant, denial, timeout, interruption, and disconnect. A modded scenario verifies checksums and character creation, rejoin, and observation by a second ordinary account. The world scenarios assert nine real chunks, native floor, wall, and door lookups, center-chunk eviction and reload, and a server-originated door change. A unit test covers a missing fragment, retry, and out-of-order and duplicate fragment handling. Redacted fixture logs are under `target/server-integration/`. Keep the raw `server-cache` directories local because vanilla writes its own logs and account databases there.
+Failsafe starts a server and the packaged client as separate JVMs, provisions ordinary accounts in a disposable cache, and removes `DISPLAY` and `WAYLAND_DISPLAY` from both child environments. It verifies login, queue grant, denial, timeout, interruption, and disconnect. A modded scenario verifies checksums and character creation, rejoin, and observation by a second ordinary account. The world scenarios assert nine real chunks, native floor, wall, and door lookups, center-chunk eviction and reload, and a server-originated door change. The walking scenario checks a detour, an obstructed destination, a server teleport, and the server's relay of both a detour waypoint and the final position to another ordinary account. A unit test covers a missing fragment, retry, and out-of-order and duplicate fragment handling. Redacted fixture logs are under `target/server-integration/`. Keep the raw `server-cache` directories local because vanilla writes its own logs and account databases there.

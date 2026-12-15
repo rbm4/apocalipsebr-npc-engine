@@ -9,7 +9,8 @@ import java.util.Map;
 import java.util.regex.Pattern;
 
 public record ConnectionConfig(String host, int port, int localPort, String username, String password,
-        String serverPassword, Path cache, List<Path> modRoots, Duration timeout, Duration hold, boolean reloadCenter) {
+        String serverPassword, Path cache, List<Path> modRoots, Duration timeout, Duration hold, boolean reloadCenter,
+        PathTarget walkTarget) {
     public static ConnectionConfig fromEnvironment(Map<String, String> env) {
         return new ConnectionConfig(required(env, "NPC_HOST"), number(env, "NPC_PORT", 16261, 1, 65535),
                 number(env, "NPC_LOCAL_PORT", 0, 0, 65535), required(env, "NPC_USERNAME"),
@@ -19,7 +20,7 @@ public record ConnectionConfig(String host, int port, int localPort, String user
                         .filter(root -> !root.isBlank()).map(Path::of).toList(),
                 Duration.ofSeconds(number(env, "NPC_TIMEOUT_SECONDS", 25, 1, 300)),
                 Duration.ofSeconds(number(env, "NPC_HOLD_SECONDS", 0, 0, 300)),
-                Boolean.parseBoolean(env.getOrDefault("NPC_RELOAD_CENTER", "false")));
+                Boolean.parseBoolean(env.getOrDefault("NPC_RELOAD_CENTER", "false")), PathTarget.parse(env.get("NPC_WALK_TARGET")));
     }
 
     private static String required(Map<String, String> env, String key) {
@@ -44,5 +45,22 @@ public record ConnectionConfig(String host, int port, int localPort, String user
 
     @Override public String toString() {
         return "ConnectionConfig[port=" + port + ", localPort=" + localPort + ", timeout=" + timeout + "]";
+    }
+
+    public record PathTarget(int x, int y) {
+        static PathTarget parse(String value) {
+            if (value == null) {
+                return null;
+            }
+            String[] tiles = value.split(",", -1);
+            if (tiles.length == 2) {
+                try {
+                    return new PathTarget(Integer.parseInt(tiles[0].strip()), Integer.parseInt(tiles[1].strip()));
+                } catch (NumberFormatException ignored) {
+                    // Report configuration without echoing environment data.
+                }
+            }
+            throw new IllegalArgumentException("NPC_WALK_TARGET requires two comma-separated tile coordinates");
+        }
     }
 }

@@ -2,6 +2,7 @@ package cloud.apocalipse.pz.npc.session;
 
 import cloud.apocalipse.pz.npc.transport.RakNetTransport;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.concurrent.TimeUnit;
 import zombie.GameTime;
 import zombie.characters.CharacterGender;
@@ -16,14 +17,17 @@ final class CharacterAdmission {
     private final String username;
     private final long queueGrantedAt;
     private final boolean readWorldPosition;
+    private final boolean restoreProfile;
     private State state;
     private boolean creationRequested;
     private Spawn spawn;
+    private Profile profile;
 
-    CharacterAdmission(String username, long queueGrantedAt, boolean readWorldPosition) {
+    CharacterAdmission(String username, long queueGrantedAt, boolean readWorldPosition, boolean restoreProfile) {
         this.username = username;
         this.queueGrantedAt = queueGrantedAt;
         this.readWorldPosition = readWorldPosition;
+        this.restoreProfile = restoreProfile;
     }
 
     void start(RakNetTransport transport) throws IOException {
@@ -65,14 +69,14 @@ final class CharacterAdmission {
                 }
                 if (readWorldPosition) {
                     GameTime.getInstance().load(packet);
-                    packet.getInt(); // Bare hands item ID.
+                    int bareHandsId = packet.getInt();
                     float x = packet.getFloat();
                     float y = packet.getFloat();
                     float z = packet.getFloat();
                     if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
                         throw new IOException("Server assigned an invalid character position");
                     }
-                    spawn = new Spawn((int) Math.floor(x), (int) Math.floor(y));
+                    spawn = new Spawn(x, y, z, (short) onlineId, bareHandsId);
                 }
                 state = State.ADMITTED;
                 LoginSession.event("CHARACTER_ADMITTED", Integer.toString(onlineId));
@@ -83,6 +87,7 @@ final class CharacterAdmission {
     }
 
     Spawn spawn() { return spawn; }
+    Profile profile() { return profile; }
 
     private void receiveProfile(RakNetTransport transport, ByteBufferReader packet) throws IOException {
         boolean exists = packet.getBoolean();
@@ -100,6 +105,11 @@ final class CharacterAdmission {
                 throw new IOException("Invalid server character profile");
             }
             if (!dead) {
+                if (restoreProfile) {
+                    byte[] saved = new byte[size];
+                    packet.bb.get(saved);
+                    profile = new Profile(worldVersion, ByteBuffer.wrap(saved));
+                }
                 LoginSession.event("PROFILE_AVAILABLE", creationRequested ? "created" : "existing");
                 transport.send(PacketType.LoginQueueDone,
                         writer -> writer.putLong(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - queueGrantedAt)));
@@ -149,7 +159,8 @@ final class CharacterAdmission {
 
     enum Progress { NONE, ADVANCED, ADMITTED }
 
-    record Spawn(int x, int y) { }
+    record Spawn(float x, float y, float z, short onlineId, int bareHandsId) { }
+    record Profile(int version, ByteBuffer data) { }
 
     private enum State { PROFILE_REQUESTED, CREATION_REQUESTED, QUEUE_RELEASE_REQUESTED, CONNECT_SENT, ADMITTED }
 }

@@ -18,6 +18,7 @@ import zombie.core.Core;
 import zombie.core.secure.PZcrypt;
 import zombie.network.PacketTypes.PacketType;
 import zombie.network.ServerWorldDatabase;
+import zombie.network.fields.character.Prediction;
 import zombie.network.packets.connection.QueuePacket.MessageType;
 import zombie.network.packets.service.ChecksumPacket;
 
@@ -36,6 +37,7 @@ public final class LoginSession {
     private long queueGrantedAt;
     private CharacterAdmission character;
     private WorldStream world;
+    private WalkingSession walking;
     private boolean reloadingCenter;
 
     public LoginSession(ConnectionConfig config, ModCatalog mods, AtomicBoolean stopping, Goal goal) {
@@ -43,6 +45,9 @@ public final class LoginSession {
         this.mods = mods;
         this.stopping = stopping;
         this.goal = goal;
+        if (goal == Goal.WALK && config.walkTarget() == null) {
+            throw new IllegalArgumentException("Set NPC_WALK_TARGET to the destination tile x,y");
+        }
     }
 
     public int run() throws IOException, InterruptedException {
@@ -67,11 +72,18 @@ public final class LoginSession {
                         case VALIDATING_CONTENT -> "CHECKSUM_TIMEOUT";
                         case ADMITTING_CHARACTER -> "CHARACTER_TIMEOUT";
                         case STREAMING_WORLD -> "WORLD_TIMEOUT";
+                        case WALKING -> "WALK_TIMEOUT";
                         case HOLDING -> throw new AssertionError(stage);
                     }, "deadline-exceeded");
                 }
                 if (stage == Stage.STREAMING_WORLD) {
                     world.tick(transport);
+                }
+                if (stage == Stage.WALKING) {
+                    walking.tick(transport);
+                    if (walking.finished()) {
+                        hold();
+                    }
                 }
                 var frame = transport.poll();
                 if (frame == null) {
@@ -87,8 +99,14 @@ public final class LoginSession {
             event("STOPPED");
             return 1;
         } finally {
-            if (world != null) {
-                world.close();
+            try {
+                if (walking != null) {
+                    walking.close();
+                }
+            } finally {
+                if (world != null) {
+                    world.close();
+                }
             }
         }
     }
@@ -165,7 +183,7 @@ public final class LoginSession {
                     if (goal != Goal.CONNECTION) {
                         HeadlessContent.load(config.cache(), ordered);
                         event("MODS_LOADED", Integer.toString(ordered.size()));
-                        if (goal == Goal.WORLD) {
+                        if (goal.streamsWorld()) {
                             WorldBootstrap.readServerWorld(update.details());
                         }
                     } else if (!ordered.isEmpty()) {
@@ -212,8 +230,8 @@ public final class LoginSession {
                 return fail("CHECKSUM_REJECTED", "lua=" + lua + " scripts=" + scripts + " animations=" + animations);
             }
             event("CONTENT_VALIDATED");
-            if (goal == Goal.CHARACTER || goal == Goal.WORLD) {
-                character = new CharacterAdmission(config.username(), queueGrantedAt, goal == Goal.WORLD);
+            if (goal == Goal.CHARACTER || goal.streamsWorld()) {
+                character = new CharacterAdmission(config.username(), queueGrantedAt, goal.streamsWorld(), goal == Goal.WALK);
                 character.start(transport);
                 stage = Stage.ADMITTING_CHARACTER;
                 deadline = System.nanoTime() + config.timeout().toNanos();
@@ -232,18 +250,36 @@ public final class LoginSession {
                     if (reloadingCenter) {
                         event("WORLD_RELOADED");
                     }
-                    hold();
+                    if (goal == Goal.WALK) {
+                        walking = new WalkingSession(world.cell(), config.username(), character.spawn(), character.profile(), config.walkTarget());
+                        stage = Stage.WALKING;
+                        deadline = System.nanoTime() + config.timeout().toNanos();
+                    } else {
+                        hold();
+                    }
                 }
             }
+        }
+        if (type == PacketType.Teleport && walking != null && walking.receiveCorrection(transport, payload)
+                && stage == Stage.WALKING) {
+            hold();
+        }
+        if (type == PacketType.PlayerUpdateReliable && goal == Goal.CHARACTER && stage == Stage.HOLDING) {
+            short id = payload.getShort();
+            var prediction = new Prediction();
+            prediction.parse(payload, null);
+            event("PLAYER_UPDATE_OBSERVED", id + " " + prediction.x + " " + prediction.y + " " + prediction.z);
         }
         if (character != null && (stage == Stage.ADMITTING_CHARACTER || stage == Stage.HOLDING)) {
             switch (character.receive(transport, type, payload)) {
                 case ADVANCED -> deadline = System.nanoTime() + config.timeout().toNanos();
                 case ADMITTED -> {
-                    if (goal == Goal.WORLD) {
+                    if (goal.streamsWorld()) {
                         var spawn = character.spawn();
-                        event("WORLD_SPAWN", spawn.x() + " " + spawn.y());
-                        world = new WorldStream(spawn.x(), spawn.y());
+                        int x = (int) Math.floor(spawn.x());
+                        int y = (int) Math.floor(spawn.y());
+                        event("WORLD_SPAWN", x + " " + y);
+                        world = new WorldStream(x, y);
                         stage = Stage.STREAMING_WORLD;
                         deadline = System.nanoTime() + config.timeout().toNanos();
                     } else {
@@ -270,7 +306,11 @@ public final class LoginSession {
         return 1;
     }
 
-    public enum Goal { CONNECTION, CONTENT, CHARACTER, WORLD }
+    public enum Goal {
+        CONNECTION, CONTENT, CHARACTER, WORLD, WALK;
 
-    private enum Stage { CONNECTING, AUTHENTICATING, WAITING_FOR_QUEUE, VALIDATING_CONTENT, ADMITTING_CHARACTER, STREAMING_WORLD, HOLDING }
+        public boolean streamsWorld() { return this == WORLD || this == WALK; }
+    }
+
+    private enum Stage { CONNECTING, AUTHENTICATING, WAITING_FOR_QUEUE, VALIDATING_CONTENT, ADMITTING_CHARACTER, STREAMING_WORLD, WALKING, HOLDING }
 }

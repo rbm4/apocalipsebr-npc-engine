@@ -33,6 +33,43 @@ class VanillaServerIT {
     private final String adminPassword = UUID.randomUUID().toString();
 
     @Test
+    void walksAndRelaysPositionToAnotherOrdinaryAccount() throws Exception {
+        try (var fixture = startFixture(false, "11417,6877,0")) {
+            fixture.provision(OBSERVER);
+            String blockedAccount = "npcblocked";
+            fixture.provision(blockedAccount);
+            try (var observer = fixture.runBotAs("join", "walk-observer", fixture.port, OBSERVER, password, 42);
+                 var bot = fixture.walk("walking", ACCOUNT, "11421,6877", 8)) {
+                observer.awaitAdmission(SESSION);
+                int id = bot.awaitAdmission(SESSION);
+                bot.await("NPC_EVENT WORLD_READY chunks=9", SESSION);
+                bot.await("NPC_EVENT WALK_ROUTE 6", SESSION); // Four tiles directly east, six around the obstruction.
+                bot.await("NPC_EVENT WALK_ARRIVED 11421.5 6877.5 0.0", SESSION);
+                String relay = "NPC_EVENT PLAYER_UPDATE_OBSERVED " + id + " ";
+                var waypoints = Files.readAllLines(bot.log).stream()
+                        .filter(line -> line.startsWith("NPC_EVENT WALK_TILE ")).toList();
+                assertEquals(6, waypoints.size());
+                observer.await(relay + "11421.5 6877.5 0.0", SESSION);
+                var updates = Files.readAllLines(observer.log);
+                assertTrue(waypoints.stream().map(line -> line.substring("NPC_EVENT WALK_TILE ".length()).split(" "))
+                        .filter(tile -> !tile[1].equals("6877"))
+                        .anyMatch(tile -> updates.contains(relay + tile[0] + ".5 " + tile[1] + ".5 0.0")),
+                        "The server did not relay any waypoint off the direct route");
+                fixture.server.command("teleportto " + ACCOUNT + " 11417.5,6877.5,0");
+                bot.await("NPC_EVENT WALK_CORRECTED 11417.5 6877.5 0.0", SESSION);
+                assertEquals(0, bot.exit(SESSION));
+                fixture.awaitUserLog(ACCOUNT, "disconnected player", 1);
+            }
+            try (var obstructed = fixture.walk("blocked-walk", blockedAccount, "11418,6877", 0)) {
+                obstructed.await("NPC_EVENT WALK_BLOCKED 11417.5 6877.5 0.0", SESSION);
+                assertEquals(0, obstructed.exit(SESSION));
+                assertFalse(obstructed.has("NPC_EVENT WALK_TILE "));
+                fixture.awaitUserLog(blockedAccount, "disconnected player", 1);
+            }
+        }
+    }
+
+    @Test
     void streamsNativeSpawnChunks() throws Exception {
         try (var fixture = startFixture(false, "11417,6877,0");
              var bot = fixture.runBot("stream-world", "spawn-chunks", fixture.port, password, 2)) {
@@ -318,15 +355,26 @@ class VanillaServerIT {
 
         private Child runBotAs(String action, String scenario, int destination, String username, String accountPassword,
                 int hold, Path... modRoots) throws IOException {
+            return runBotAs(action, scenario, destination, username, accountPassword, hold, Map.of(), modRoots);
+        }
+
+        private Child walk(String scenario, String username, String target, int hold) throws IOException {
+            return runBotAs("walk", scenario, port, username, password, hold, Map.of("NPC_WALK_TARGET", target));
+        }
+
+        private Child runBotAs(String action, String scenario, int destination, String username, String accountPassword,
+                int hold, Map<String, String> overrides, Path... modRoots) throws IOException {
             var command = javaCommand("connect".equals(action) ? "512m" : "2g");
             command.addAll(List.of("-cp", artifact + SEP + gameJar, "cloud.apocalipse.pz.npc.Main", action));
-            return child(command, scenario, Map.of("NPC_HOST", "127.0.0.1", "NPC_PORT", "" + destination,
+            var settings = new java.util.HashMap<>(Map.of("NPC_HOST", "127.0.0.1", "NPC_PORT", "" + destination,
                     "NPC_USERNAME", username, "NPC_PASSWORD", accountPassword,
                     "NPC_CACHE_DIR", run.resolve(scenario + "-cache").toString(),
-                    "NPC_TIMEOUT_SECONDS", "stream-world".equals(action) || "join".equals(action) ? "35" : "12",
+                    "NPC_TIMEOUT_SECONDS", "stream-world".equals(action) || "join".equals(action) || "walk".equals(action) ? "35" : "12",
                     "NPC_HOLD_SECONDS", "" + hold,
                     "NPC_RELOAD_CENTER", Boolean.toString("reload-chunks".equals(scenario)),
                     "NPC_MOD_ROOTS", Stream.of(modRoots).map(Path::toString).collect(Collectors.joining(SEP))));
+            settings.putAll(overrides);
+            return child(command, scenario, settings);
         }
 
         private void provision(String username) throws Exception {

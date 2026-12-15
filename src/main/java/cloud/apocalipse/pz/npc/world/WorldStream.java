@@ -58,6 +58,8 @@ public final class WorldStream implements AutoCloseable {
 
     public boolean ready() { return ready; }
 
+    public IsoCell cell() { return cell; }
+
     public void reloadCenter() throws IOException {
         unload(window.get(center).chunk);
         if (cell.getChunk(center.x(), center.y()) != null) {

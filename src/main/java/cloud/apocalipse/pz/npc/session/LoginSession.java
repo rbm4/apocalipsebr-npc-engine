@@ -1,0 +1,177 @@
+package cloud.apocalipse.pz.npc.session;
+
+import static zombie.core.raknet.RakNetPeerInterface.*;
+
+import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig;
+import cloud.apocalipse.pz.npc.content.DefinitionLoader;
+import cloud.apocalipse.pz.npc.content.ModCatalog;
+import cloud.apocalipse.pz.npc.protocol.ConnectionDetailsDecoder;
+import cloud.apocalipse.pz.npc.transport.RakNetTransport;
+import java.io.IOException;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import zombie.core.Core;
+import zombie.core.secure.PZcrypt;
+import zombie.network.PacketTypes.PacketType;
+import zombie.network.ServerWorldDatabase;
+import zombie.network.packets.connection.QueuePacket.MessageType;
+
+public final class LoginSession {
+    private static final Set<String> DENIALS = Set.of("InvalidUsernamePassword", "UnknownUsername", "AlreadyConnected",
+            "ServerFull", "AccessDenied", "Banned", "BannedReason", "ClientVersionMismatch", "WrongAuthenticationMethod",
+            "InvalidUsername", "Ping", "UserPasswordRequired");
+    private final ConnectionConfig config;
+    private final ModCatalog mods;
+    private final AtomicBoolean stopping;
+    private final ConnectionDetailsDecoder details = new ConnectionDetailsDecoder();
+    private Stage stage = Stage.CONNECTING;
+    private long deadline;
+
+    public LoginSession(ConnectionConfig config, ModCatalog mods, AtomicBoolean stopping) {
+        this.config = config;
+        this.mods = mods;
+        this.stopping = stopping;
+    }
+
+    public int run() throws IOException, InterruptedException {
+        try (var transport = new RakNetTransport(config.localPort())) {
+            event("PEER_READY");
+            int status = transport.connect(config.host(), config.port(), config.serverPassword());
+            if (status != 0) {
+                return fail("TRANSPORT_REJECTED", "connect-status-" + status);
+            }
+            deadline = System.nanoTime() + config.timeout().toNanos();
+            while (!stopping.get()) {
+                if (System.nanoTime() >= deadline) {
+                    if (stage == Stage.QUEUE_GRANTED) {
+                        transport.disconnect();
+                        event("DISCONNECTED");
+                        return 0;
+                    }
+                    return fail(switch (stage) {
+                        case CONNECTING -> "TRANSPORT_TIMEOUT";
+                        case AUTHENTICATING -> "LOGIN_TIMEOUT";
+                        case WAITING_FOR_QUEUE -> "QUEUE_TIMEOUT";
+                        case QUEUE_GRANTED -> throw new AssertionError(stage);
+                    }, "deadline-exceeded");
+                }
+                var frame = transport.poll();
+                if (frame == null) {
+                    Thread.sleep(2);
+                    continue;
+                }
+                Integer result = receive(transport, frame);
+                if (result != null) {
+                    return result;
+                }
+            }
+            transport.disconnect();
+            event("STOPPED");
+            return 1;
+        }
+    }
+
+    private Integer receive(RakNetTransport transport, RakNetTransport.Frame frame) throws IOException {
+        switch (frame.id()) {
+            case ID_CONNECTION_REQUEST_ACCEPTED -> {
+                if (stage == Stage.CONNECTING) {
+                    transport.accept(frame.guid());
+                    event("TRANSPORT_CONNECTED");
+                    transport.send(PacketType.Login, packet -> {
+                        packet.putUTF(config.username());
+                        packet.putUTF(PZcrypt.hash(ServerWorldDatabase.encrypt(config.password())));
+                        packet.putUTF(Core.getInstance().getVersionNumber());
+                        packet.putInt(1); // Ordinary account/password authentication
+                    });
+                    stage = Stage.AUTHENTICATING;
+                    deadline = System.nanoTime() + config.timeout().toNanos();
+                    event("LOGIN_SENT");
+                }
+            }
+            case ID_CONNECTION_ATTEMPT_FAILED -> {
+                if (stage == Stage.CONNECTING) {
+                    return fail("TRANSPORT_TIMEOUT", "connection-attempt-failed");
+                }
+            }
+            case ID_ALREADY_CONNECTED, ID_CONNECTION_BANNED, ID_INVALID_PASSWORD, ID_NO_FREE_INCOMING_CONNECTIONS,
+                 ID_INCOMPATIBLE_PROTOCOL_VERSION -> {
+                if (stage == Stage.CONNECTING) {
+                    return fail("TRANSPORT_REJECTED", "raknet-" + frame.id());
+                }
+            }
+            case ID_DISCONNECTION_NOTIFICATION, ID_CONNECTION_LOST, ID_REMOTE_CONNECTION_LOST,
+                 ID_REMOTE_DISCONNECTION_NOTIFICATION -> {
+                if (transport.owns(frame)) {
+                    transport.remoteClosed();
+                    return fail("CONNECTION_LOST", "raknet-" + frame.id());
+                }
+            }
+            case ID_USER_PACKET_ENUM -> {
+                if (transport.owns(frame)) {
+                    return receiveUserPacket(transport, frame);
+                }
+            }
+            default -> { /* Native traffic outside the admission handshake. */ }
+        }
+        return null;
+    }
+
+    private Integer receiveUserPacket(RakNetTransport transport, RakNetTransport.Frame frame) throws IOException {
+        var payload = frame.payload();
+        PacketType type = PacketType.getById(payload.getShort());
+        if (type == PacketType.AccessDenied) {
+            String reason = payload.getUTF().split("##", 2)[0];
+            return fail("LOGIN_DENIED", DENIALS.contains(reason) ? reason : "server-denied");
+        }
+        if (type == PacketType.GoogleAuthRequest && stage == Stage.AUTHENTICATING) {
+            return fail("LOGIN_DENIED", "second-factor-required");
+        }
+        if (type == PacketType.RequestData && stage == Stage.AUTHENTICATING) {
+            var update = details.receive(payload);
+            if (update.acknowledge()) {
+                transport.send(PacketType.RequestData, ConnectionDetailsDecoder::writeAcknowledgement);
+            }
+            if (update.requirements() != null) {
+                event("ACCOUNT_ADMITTED");
+                var requiredIds = update.requirements().stream().map(ConnectionDetailsDecoder.RequiredMod::id).toList();
+                try {
+                    var ordered = mods.resolve(requiredIds);
+                    event("CONTENT_RESOLVED", Integer.toString(ordered.size()));
+                    if (!ordered.isEmpty()) {
+                        event("DEFINITIONS_PARSED", Integer.toString(DefinitionLoader.load(ordered).size()));
+                    }
+                } catch (ModCatalog.ContentException error) {
+                    String id = error.modId().matches("[a-zA-Z0-9._-]{1,128}") ? error.modId() : "invalid-mod-id";
+                    return fail(error.reason().equals("missing") ? "CONTENT_MISSING" : "CONTENT_INCOMPATIBLE", id);
+                }
+                event("CHECKSUM_PENDING");
+                transport.send(PacketType.LoginQueueRequest, packet -> { });
+                stage = Stage.WAITING_FOR_QUEUE;
+                deadline = System.nanoTime() + config.timeout().toNanos();
+                event("QUEUE_REQUESTED");
+            }
+        }
+        if (type == PacketType.LoginQueueRequest && stage == Stage.WAITING_FOR_QUEUE) {
+            var message = payload.getEnum(MessageType.class);
+            if (message == MessageType.PlaceInQueue) {
+                event("QUEUED", Integer.toString(payload.getByte() & 255));
+            } else if (message == MessageType.ConnectionImmediate) {
+                stage = Stage.QUEUE_GRANTED;
+                deadline = System.nanoTime() + config.hold().toNanos();
+                event("QUEUE_GRANTED");
+            }
+        }
+        return null;
+    }
+
+    public static void event(String event, String... details) {
+        System.out.println("NPC_EVENT " + event + (details.length == 0 ? "" : " " + String.join(" ", details)));
+    }
+
+    private static int fail(String event, String reason) {
+        event(event, reason);
+        return 1;
+    }
+
+    private enum Stage { CONNECTING, AUTHENTICATING, WAITING_FOR_QUEUE, QUEUE_GRANTED }
+}

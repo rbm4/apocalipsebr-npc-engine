@@ -1,0 +1,96 @@
+package cloud.apocalipse.pz.npc.transport;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.function.Consumer;
+import zombie.core.network.ByteBufferReader;
+import zombie.core.network.ByteBufferWriter;
+import zombie.core.raknet.RakNetPeerInterface;
+import zombie.core.secure.PZcrypt;
+import zombie.network.PacketTypes.PacketType;
+
+/** All Java-side peer and buffer operations belong to the session thread. */
+public final class RakNetTransport implements AutoCloseable {
+    private final RakNetPeerInterface peer;
+    private final ByteBufferReader incoming = new ByteBufferReader(ByteBuffer.allocate(1_000_000));
+    private final ByteBufferWriter outgoing = new ByteBufferWriter(ByteBuffer.allocate(65_536));
+    private long guid;
+
+    public RakNetTransport(int localPort) throws IOException {
+        System.loadLibrary("RakNet64");
+        System.loadLibrary("ZNetNoSteam64");
+        RakNetPeerInterface.init();
+        peer = new RakNetPeerInterface();
+        peer.Init(false);
+        try {
+            peer.SetMaximumIncomingConnections(0);
+            peer.SetClientPort(localPort);
+            peer.SetOccasionalPing(true);
+            int status = peer.Startup(1);
+            if (status != 0) {
+                throw new IOException("RakNet peer startup failed with status " + status);
+            }
+        } catch (IOException | RuntimeException | LinkageError error) {
+            peer.Shutdown();
+            throw error;
+        }
+    }
+
+    public int connect(String host, int port, String serverPassword) {
+        return peer.Connect(host, port, PZcrypt.hash(serverPassword, true), false);
+    }
+
+    public Frame poll() {
+        if (!peer.Receive(incoming.bb)) {
+            return null;
+        }
+        return new Frame(incoming.getByte() & 255, peer.getGuidOfPacket(), incoming);
+    }
+
+    public void accept(long connectionGuid) {
+        guid = connectionGuid;
+    }
+
+    public boolean owns(Frame frame) {
+        return guid != 0 && frame.guid() == guid;
+    }
+
+    public void send(PacketType type, Consumer<ByteBufferWriter> write) throws IOException {
+        outgoing.clear();
+        try {
+            outgoing.putByte(RakNetPeerInterface.ID_USER_PACKET_ENUM);
+            outgoing.putShort(type.getId());
+            write.accept(outgoing);
+            outgoing.flip();
+            int status = peer.Send(outgoing.bb, type.packetPriority, type.packetReliability, type.orderingChannel, guid, false);
+            if (status <= 0) {
+                throw new IOException("RakNet could not send " + type.name());
+            }
+        } finally {
+            Arrays.fill(outgoing.bb.array(), 0, outgoing.bb.limit(), (byte) 0);
+        }
+    }
+
+    public void disconnect() {
+        if (guid != 0) {
+            peer.disconnect(guid, "headless-client-exit");
+            guid = 0;
+        }
+    }
+
+    public void remoteClosed() {
+        guid = 0;
+    }
+
+    @Override public void close() {
+        try {
+            disconnect();
+        } finally {
+            peer.Shutdown();
+        }
+    }
+
+    /** Payload is valid only until the next call to poll. */
+    public record Frame(int id, long guid, ByteBufferReader payload) { }
+}

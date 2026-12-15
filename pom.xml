@@ -1,0 +1,109 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>cloud.apocalipse.pz</groupId>
+    <artifactId>apocalipsebr-npc-engine</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <properties>
+        <maven.compiler.release>25</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <vineflower.version>1.11.2</vineflower.version>
+        <pz.decompile.heap>4g</pz.decompile.heap>
+        <pz.steam.build>unspecified</pz.steam.build>
+        <pz.it.home>/opt/pzserver</pz.it.home>
+    </properties>
+    <dependencies>
+        <dependency>
+            <groupId>local.projectzomboid</groupId>
+            <artifactId>original-game</artifactId>
+            <version>external</version>
+            <scope>system</scope>
+            <systemPath>${pz.game.jar}</systemPath>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>5.13.4</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+    <build>
+        <plugins>
+            <plugin>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.14.1</version>
+            </plugin>
+            <plugin>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.5.4</version>
+            </plugin>
+            <plugin>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.4.2</version>
+                <configuration><archive><manifest>
+                    <mainClass>cloud.apocalipse.pz.npc.Main</mainClass>
+                </manifest></archive></configuration>
+            </plugin>
+            <plugin>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.2.0</version>
+                <dependencies>
+                    <dependency>
+                        <groupId>org.vineflower</groupId>
+                        <artifactId>vineflower</artifactId>
+                        <version>${vineflower.version}</version>
+                    </dependency>
+                </dependencies>
+                <executions><execution>
+                    <id>decompile-original-game</id>
+                    <phase>generate-sources</phase>
+                    <goals><goal>run</goal></goals>
+                    <configuration><target>
+                        <exec executable="${java.home}/bin/java" failonerror="true" timeout="600000">
+                            <arg value="-Xmx${pz.decompile.heap}"/>
+                            <arg value="-XX:ActiveProcessorCount=4"/>
+                            <arg value="--class-path"/>
+                            <arg pathref="maven.plugin.classpath"/>
+                            <arg file="${project.basedir}/build/VanillaSources.java"/>
+                            <arg value="${pz.game.jar}"/>
+                            <arg file="${project.basedir}/decompiled"/>
+                            <arg file="${project.build.outputDirectory}/pz-build.properties"/>
+                            <arg value="${vineflower.version}"/>
+                            <arg value="${pz.steam.build}"/>
+                        </exec>
+                    </target></configuration>
+                </execution></executions>
+            </plugin>
+        </plugins>
+    </build>
+    <profiles>
+        <profile>
+            <id>original-game-windows</id>
+            <activation><os><family>Windows</family></os></activation>
+            <properties>
+                <pz.it.home>Z:/SteamLibrary/steamapps/common/ProjectZomboid</pz.it.home>
+                <pz.game.jar>${pz.it.home}/projectzomboid.jar</pz.game.jar>
+            </properties>
+        </profile>
+        <profile>
+            <id>original-game-linux</id>
+            <activation><os><name>Linux</name></os></activation>
+            <properties><pz.game.jar>${pz.it.home}/java/projectzomboid.jar</pz.game.jar></properties>
+        </profile>
+        <profile>
+            <id>server-integration</id>
+            <build><plugins><plugin>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <version>3.5.4</version>
+                <configuration><systemPropertyVariables>
+                    <pz.it.home>${pz.it.home}</pz.it.home>
+                    <pz.it.jar>${pz.game.jar}</pz.it.jar>
+                    <pz.it.artifact>${project.build.directory}/${project.build.finalName}.jar</pz.it.artifact>
+                    <pz.it.output>${project.build.directory}/server-integration</pz.it.output>
+                </systemPropertyVariables></configuration>
+                <executions><execution><goals><goal>integration-test</goal><goal>verify</goal></goals></execution></executions>
+            </plugin></plugins></build>
+        </profile>
+    </profiles>
+</project>

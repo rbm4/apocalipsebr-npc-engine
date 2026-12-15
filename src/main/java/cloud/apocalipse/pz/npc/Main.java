@@ -20,7 +20,7 @@ public final class Main {
     public static void main(String[] args) {
         try {
             if (args.length == 0 || "--help".equals(args[0])) {
-                System.out.println("Usage: build-info | check-content <mod-id[,mod-id...]> <mods-root>... | connect | validate-content | join");
+                System.out.println("Usage: build-info | check-content <mod-id[,mod-id...]> <mods-root>... | connect | validate-content | join | stream-world");
                 return;
             }
             GameBuild build = GameBuild.verify();
@@ -36,9 +36,10 @@ public final class Main {
                     System.out.println("Resolved mods " + mods.stream().map(ModCatalog.Mod::id).toList());
                     System.out.println("Parsed definitions " + definitions.keySet().stream().sorted().toList());
                 }
-                case "connect", "validate-content", "join" -> {
+                case "connect", "validate-content", "join", "stream-world" -> {
                     var goal = switch (args[0]) {
                         case "join" -> LoginSession.Goal.CHARACTER;
+                        case "stream-world" -> LoginSession.Goal.WORLD;
                         case "validate-content" -> LoginSession.Goal.CONTENT;
                         default -> LoginSession.Goal.CONNECTION;
                     };
@@ -83,6 +84,9 @@ public final class Main {
             return 1;
         } catch (RuntimeException error) {
             LoginSession.event("FAILED", error.getClass().getSimpleName());
+            if (goal == LoginSession.Goal.WORLD) {
+                error.printStackTrace(System.err);
+            }
             return 1;
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();

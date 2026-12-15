@@ -8,6 +8,8 @@ import cloud.apocalipse.pz.npc.content.HeadlessContent;
 import cloud.apocalipse.pz.npc.content.ModCatalog;
 import cloud.apocalipse.pz.npc.protocol.ConnectionDetailsDecoder;
 import cloud.apocalipse.pz.npc.transport.RakNetTransport;
+import cloud.apocalipse.pz.npc.world.WorldBootstrap;
+import cloud.apocalipse.pz.npc.world.WorldStream;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.util.Set;
@@ -33,6 +35,8 @@ public final class LoginSession {
     private long deadline;
     private long queueGrantedAt;
     private CharacterAdmission character;
+    private WorldStream world;
+    private boolean reloadingCenter;
 
     public LoginSession(ConnectionConfig config, ModCatalog mods, AtomicBoolean stopping, Goal goal) {
         this.config = config;
@@ -62,8 +66,12 @@ public final class LoginSession {
                         case WAITING_FOR_QUEUE -> "QUEUE_TIMEOUT";
                         case VALIDATING_CONTENT -> "CHECKSUM_TIMEOUT";
                         case ADMITTING_CHARACTER -> "CHARACTER_TIMEOUT";
+                        case STREAMING_WORLD -> "WORLD_TIMEOUT";
                         case HOLDING -> throw new AssertionError(stage);
                     }, "deadline-exceeded");
+                }
+                if (stage == Stage.STREAMING_WORLD) {
+                    world.tick(transport);
                 }
                 var frame = transport.poll();
                 if (frame == null) {
@@ -78,6 +86,10 @@ public final class LoginSession {
             transport.disconnect();
             event("STOPPED");
             return 1;
+        } finally {
+            if (world != null) {
+                world.close();
+            }
         }
     }
 
@@ -144,15 +156,18 @@ public final class LoginSession {
             if (update.acknowledge()) {
                 transport.send(PacketType.RequestData, ConnectionDetailsDecoder::writeAcknowledgement);
             }
-            if (update.requirements() != null) {
+            if (update.details() != null) {
                 event("ACCOUNT_ADMITTED");
-                var requiredIds = update.requirements().stream().map(ConnectionDetailsDecoder.RequiredMod::id).toList();
+                var requiredIds = update.details().requirements().stream().map(ConnectionDetailsDecoder.RequiredMod::id).toList();
                 try {
                     var ordered = mods.resolve(requiredIds);
                     event("CONTENT_RESOLVED", Integer.toString(ordered.size()));
                     if (goal != Goal.CONNECTION) {
                         HeadlessContent.load(config.cache(), ordered);
                         event("MODS_LOADED", Integer.toString(ordered.size()));
+                        if (goal == Goal.WORLD) {
+                            WorldBootstrap.readServerWorld(update.details());
+                        }
                     } else if (!ordered.isEmpty()) {
                         event("DEFINITIONS_PARSED", Integer.toString(DefinitionLoader.load(ordered).size()));
                     }
@@ -197,8 +212,8 @@ public final class LoginSession {
                 return fail("CHECKSUM_REJECTED", "lua=" + lua + " scripts=" + scripts + " animations=" + animations);
             }
             event("CONTENT_VALIDATED");
-            if (goal == Goal.CHARACTER) {
-                character = new CharacterAdmission(config.username(), queueGrantedAt);
+            if (goal == Goal.CHARACTER || goal == Goal.WORLD) {
+                character = new CharacterAdmission(config.username(), queueGrantedAt, goal == Goal.WORLD);
                 character.start(transport);
                 stage = Stage.ADMITTING_CHARACTER;
                 deadline = System.nanoTime() + config.timeout().toNanos();
@@ -206,10 +221,35 @@ public final class LoginSession {
                 hold();
             }
         }
+        if (world != null) {
+            world.receive(transport, type, payload);
+            if (stage == Stage.STREAMING_WORLD && world.ready()) {
+                if (config.reloadCenter() && !reloadingCenter) {
+                    world.reloadCenter();
+                    reloadingCenter = true;
+                    deadline = System.nanoTime() + config.timeout().toNanos();
+                } else {
+                    if (reloadingCenter) {
+                        event("WORLD_RELOADED");
+                    }
+                    hold();
+                }
+            }
+        }
         if (character != null && (stage == Stage.ADMITTING_CHARACTER || stage == Stage.HOLDING)) {
             switch (character.receive(transport, type, payload)) {
                 case ADVANCED -> deadline = System.nanoTime() + config.timeout().toNanos();
-                case ADMITTED -> hold();
+                case ADMITTED -> {
+                    if (goal == Goal.WORLD) {
+                        var spawn = character.spawn();
+                        event("WORLD_SPAWN", spawn.x() + " " + spawn.y());
+                        world = new WorldStream(spawn.x(), spawn.y());
+                        stage = Stage.STREAMING_WORLD;
+                        deadline = System.nanoTime() + config.timeout().toNanos();
+                    } else {
+                        hold();
+                    }
+                }
                 case NONE -> { }
             }
         }
@@ -230,7 +270,7 @@ public final class LoginSession {
         return 1;
     }
 
-    public enum Goal { CONNECTION, CONTENT, CHARACTER }
+    public enum Goal { CONNECTION, CONTENT, CHARACTER, WORLD }
 
-    private enum Stage { CONNECTING, AUTHENTICATING, WAITING_FOR_QUEUE, VALIDATING_CONTENT, ADMITTING_CHARACTER, HOLDING }
+    private enum Stage { CONNECTING, AUTHENTICATING, WAITING_FOR_QUEUE, VALIDATING_CONTENT, ADMITTING_CHARACTER, STREAMING_WORLD, HOLDING }
 }

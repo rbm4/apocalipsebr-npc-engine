@@ -9,7 +9,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 
 public record ConnectionConfig(String host, int port, int localPort, String username, String password,
-        String serverPassword, Path cache, List<Path> modRoots, Duration timeout, Duration hold) {
+        String serverPassword, Path cache, List<Path> modRoots, Duration timeout, Duration hold, boolean reloadCenter) {
     public static ConnectionConfig fromEnvironment(Map<String, String> env) {
         return new ConnectionConfig(required(env, "NPC_HOST"), number(env, "NPC_PORT", 16261, 1, 65535),
                 number(env, "NPC_LOCAL_PORT", 0, 0, 65535), required(env, "NPC_USERNAME"),
@@ -18,7 +18,8 @@ public record ConnectionConfig(String host, int port, int localPort, String user
                 Arrays.stream(env.getOrDefault("NPC_MOD_ROOTS", "").split(Pattern.quote(File.pathSeparator)))
                         .filter(root -> !root.isBlank()).map(Path::of).toList(),
                 Duration.ofSeconds(number(env, "NPC_TIMEOUT_SECONDS", 25, 1, 300)),
-                Duration.ofSeconds(number(env, "NPC_HOLD_SECONDS", 0, 0, 300)));
+                Duration.ofSeconds(number(env, "NPC_HOLD_SECONDS", 0, 0, 300)),
+                Boolean.parseBoolean(env.getOrDefault("NPC_RELOAD_CENTER", "false")));
     }
 
     private static String required(Map<String, String> env, String key) {

@@ -33,6 +33,44 @@ class VanillaServerIT {
     private final String adminPassword = UUID.randomUUID().toString();
 
     @Test
+    void streamsNativeSpawnChunks() throws Exception {
+        try (var fixture = startFixture(false, "11417,6877,0");
+             var bot = fixture.runBot("stream-world", "spawn-chunks", fixture.port, password, 2)) {
+            bot.awaitAdmission(SESSION);
+            bot.await("NPC_EVENT CHUNK_LOADED 1427 859 ", SESSION);
+            bot.await("NPC_EVENT WORLD_READY chunks=9", SESSION);
+            bot.await("NPC_EVENT WORLD_DOOR ", SESSION);
+            bot.await("NPC_EVENT CHUNK_OBJECT_STATE ", SESSION);
+            String ready = bot.awaitEventLine("NPC_EVENT WORLD_READY ", SESSION);
+            assertTrue(ready.matches(".*floors=[1-9][0-9]* walls=[1-9][0-9]* doors=[1-9][0-9]*"), ready);
+            assertEquals(0, bot.exit(SESSION));
+            fixture.awaitUserLog(ACCOUNT, "fully connected", 1);
+            fixture.awaitUserLog(ACCOUNT, "disconnected player", 1);
+        }
+    }
+
+    @Test
+    void reloadsNativeChunkAndReceivesServerDoorChange() throws Exception {
+        try (var fixture = startFixture(true, "11417,6877,0", true);
+             var bot = fixture.runBot("stream-world", "reload-chunks", fixture.port, password, 12,
+                     fixture.run.resolve("server-cache/mods"))) {
+            bot.await("NPC_EVENT CHUNK_UNLOADED 1427 859", SESSION);
+            bot.await("NPC_EVENT WORLD_RELOADED", SESSION);
+            assertEquals(2, Files.readAllLines(bot.log).stream()
+                    .filter(line -> line.startsWith("NPC_EVENT CHUNK_LOADED 1427 859 ")).count());
+            String door = bot.awaitEventLine("NPC_EVENT WORLD_DOOR ", SESSION);
+            String[] fields = door.substring("NPC_EVENT WORLD_DOOR ".length()).split(" ");
+            String location = String.join(" ", fields[0], fields[1], fields[2], fields[3]);
+            boolean expected = !Boolean.parseBoolean(fields[4]);
+            Files.writeString(fixture.run.resolve("server-cache/mods/fixture/42/phase3-door.txt"), location + "\n");
+            fixture.server.command("reloadlua NpcPhaseThreeDoor.lua");
+            fixture.server.await("NPC_FIXTURE_DOOR_TOGGLED " + location + " " + expected, SESSION);
+            bot.await("NPC_EVENT DOOR_SYNCED " + location + " " + expected, SESSION);
+            assertEquals(0, bot.exit(SESSION));
+        }
+    }
+
+    @Test
     void ordinaryAccountExchangesLoginPacketsAndDisconnects() throws Exception {
         try (var fixture = startFixture(false)) {
             String guid;
@@ -133,6 +171,14 @@ class VanillaServerIT {
     }
 
     private Fixture startFixture(boolean modded) throws Exception {
+        return startFixture(modded, "0,0,0");
+    }
+
+    private Fixture startFixture(boolean modded, String spawn) throws Exception {
+        return startFixture(modded, spawn, false);
+    }
+
+    private Fixture startFixture(boolean modded, String spawn, boolean doorControl) throws Exception {
         Path output = Files.createDirectories(propertyPath("pz.it.output"));
         Path run = Files.createTempDirectory(output, modded ? "mod-required-" : "vanilla-");
         Path home = propertyPath("pz.it.home");
@@ -144,6 +190,22 @@ class VanillaServerIT {
         Path cache = Files.createDirectories(run.resolve("server-cache"));
         if (modded) {
             stageMod(cache.resolve("mods"), "0.01");
+        }
+        if (doorControl) {
+            Path serverLua = Files.createDirectories(cache.resolve("mods/fixture/42/media/lua/server"));
+            Files.writeString(serverLua.resolve("NpcPhaseThreeDoor.lua"), """
+                    local trigger = getModFileReader("npc-fixture-mod", "phase3-door.txt")
+                    if not trigger then return end
+                    local coordinates = trigger:readLine()
+                    trigger:close()
+                    local x, y, z, index = string.match(coordinates, "^(%d+) (%d+) (%d+) (%d+)$")
+                    local square = getCell():getGridSquare(tonumber(x), tonumber(y), tonumber(z))
+                    local door = square:getObjects():get(tonumber(index))
+                    assert(instanceof(door, "IsoDoor"))
+                    door:ToggleDoorSilent()
+                    door:sync()
+                    print("NPC_FIXTURE_DOOR_TOGGLED " .. coordinates .. " " .. tostring(door:isOpen()))
+                    """);
         }
         Path settings = Files.createDirectories(cache.resolve("Server"));
         int port;
@@ -160,13 +222,14 @@ class VanillaServerIT {
                 Mods=%s
                 WorkshopItems=
                 Map=Muldraugh, KY
+                SpawnPoint=%s
                 MaxPlayers=4
                 LoginQueueEnabled=true
                 DoLuaChecksum=true
                 RCONPort=0
                 DefaultPort=%d
                 UDPPort=%d
-                """.formatted(modded ? REQUIRED_MOD : "", port, udpPort));
+                """.formatted(modded ? REQUIRED_MOD : "", spawn, port, udpPort));
         Files.writeString(settings.resolve("npc-fixture_SandboxVars.lua"),
                 "SandboxVars = { VERSION = 6, Zombies = 6, ZombieConfig = { PopulationMultiplier = 0 } }\n");
         Files.writeString(run.resolve("runtime.txt"), "game.sha256=" + GameBuild.sha256(gameJar)
@@ -260,8 +323,9 @@ class VanillaServerIT {
             return child(command, scenario, Map.of("NPC_HOST", "127.0.0.1", "NPC_PORT", "" + destination,
                     "NPC_USERNAME", username, "NPC_PASSWORD", accountPassword,
                     "NPC_CACHE_DIR", run.resolve(scenario + "-cache").toString(),
-                    "NPC_TIMEOUT_SECONDS", "join".equals(action) ? "35" : "12",
+                    "NPC_TIMEOUT_SECONDS", "stream-world".equals(action) || "join".equals(action) ? "35" : "12",
                     "NPC_HOLD_SECONDS", "" + hold,
+                    "NPC_RELOAD_CENTER", Boolean.toString("reload-chunks".equals(scenario)),
                     "NPC_MOD_ROOTS", Stream.of(modRoots).map(Path::toString).collect(Collectors.joining(SEP))));
         }
 
@@ -400,9 +464,14 @@ class VanillaServerIT {
 
         int awaitAdmission(Duration timeout) throws Exception {
             String marker = "NPC_EVENT CHARACTER_ADMITTED ";
-            await(marker, timeout);
-            String line = Files.readAllLines(log).stream().filter(value -> value.startsWith(marker)).findFirst().orElseThrow();
+            String line = awaitEventLine(marker, timeout);
             return Integer.parseInt(line.substring(marker.length()));
+        }
+
+        String awaitEventLine(String marker, Duration timeout) throws Exception {
+            await(marker, timeout);
+            return Files.readAllLines(log).stream().filter(value -> value.startsWith(marker)).reduce((first, second) -> second)
+                    .orElseThrow();
         }
 
         @Override public void close() throws InterruptedException {

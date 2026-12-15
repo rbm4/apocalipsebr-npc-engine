@@ -11,7 +11,7 @@ import zombie.core.network.ByteBufferWriter;
 import zombie.network.RequestDataManager;
 import zombie.network.packets.RequestDataPacket.RequestID;
 
-/** Reassembles only RequestData/ConnectionDetails and decodes its non-Steam prefix. */
+/** Reassembles RequestData/ConnectionDetails and transfers ownership of its world payload. */
 public final class ConnectionDetailsDecoder {
     private static final int FULL = 2;
     private static final int PART = 3;
@@ -29,7 +29,9 @@ public final class ConnectionDetailsDecoder {
             return new Update(null, false);
         }
         if (type == FULL && data == null) {
-            return new Update(readRequirements(packet), false);
+            var buffer = ByteBuffer.allocate(packet.remaining());
+            buffer.put(packet.bb).flip();
+            return new Update(readDetails(new ByteBufferReader(buffer)), false);
         }
         if (type != PART) {
             throw new IOException("Unexpected connecting-details request type " + type);
@@ -53,9 +55,9 @@ public final class ConnectionDetailsDecoder {
             sinceAck += length;
         }
         if (received == total) {
-            var requirements = readRequirements(new ByteBufferReader(ByteBuffer.wrap(data)));
+            var details = readDetails(new ByteBufferReader(ByteBuffer.wrap(data)));
             data = null;
-            return new Update(requirements, false);
+            return new Update(details, false);
         }
         boolean ack = sinceAck >= RequestDataManager.packSize;
         if (ack) {
@@ -69,7 +71,7 @@ public final class ConnectionDetailsDecoder {
         packet.putEnum(RequestID.ConnectionDetails);
     }
 
-    private static List<RequiredMod> readRequirements(ByteBufferReader packet) throws IOException {
+    private static Details readDetails(ByteBufferReader packet) throws IOException {
         packet.getBoolean(); // Coop host flag
         packet.getInt(); // Server player limit
         if (packet.getBoolean()) {
@@ -77,7 +79,7 @@ public final class ConnectionDetailsDecoder {
         }
         packet.getByte(); // Reserved connection slot
         new Role("").parse(packet);
-        packet.getUTF(); // Map identifier
+        String map = packet.getUTF();
         int count = packet.getInt();
         if (count < 0 || count > MAX_MODS) {
             throw new IOException("Invalid connecting-details mod count " + count);
@@ -86,9 +88,10 @@ public final class ConnectionDetailsDecoder {
         for (int i = 0; i < count; i++) {
             required.add(new RequiredMod(packet.getUTF(), packet.getUTF(), packet.getUTF()));
         }
-        return List.copyOf(required);
+        return new Details(map, List.copyOf(required), packet);
     }
 
     public record RequiredMod(String id, String workshopId, String name) { }
-    public record Update(List<RequiredMod> requirements, boolean acknowledge) { }
+    public record Details(String map, List<RequiredMod> requirements, ByteBufferReader worldData) { }
+    public record Update(Details details, boolean acknowledge) { }
 }

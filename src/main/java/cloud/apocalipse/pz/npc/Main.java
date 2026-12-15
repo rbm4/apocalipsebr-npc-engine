@@ -20,7 +20,7 @@ public final class Main {
     public static void main(String[] args) {
         try {
             if (args.length == 0 || "--help".equals(args[0])) {
-                System.out.println("Usage: build-info | check-content <mod-id[,mod-id...]> <mods-root>... | connect");
+                System.out.println("Usage: build-info | check-content <mod-id[,mod-id...]> <mods-root>... | connect | validate-content | join");
                 return;
             }
             GameBuild build = GameBuild.verify();
@@ -36,8 +36,13 @@ public final class Main {
                     System.out.println("Resolved mods " + mods.stream().map(ModCatalog.Mod::id).toList());
                     System.out.println("Parsed definitions " + definitions.keySet().stream().sorted().toList());
                 }
-                case "connect" -> {
-                    int status = connect(build);
+                case "connect", "validate-content", "join" -> {
+                    var goal = switch (args[0]) {
+                        case "join" -> LoginSession.Goal.CHARACTER;
+                        case "validate-content" -> LoginSession.Goal.CONTENT;
+                        default -> LoginSession.Goal.CONNECTION;
+                    };
+                    int status = connect(build, goal);
                     if (status != 0) {
                         System.exit(status);
                     }
@@ -50,7 +55,7 @@ public final class Main {
         }
     }
 
-    private static int connect(GameBuild build) {
+    private static int connect(GameBuild build, LoginSession.Goal goal) {
         var stopping = new AtomicBoolean();
         var stopped = new CountDownLatch(1);
         Thread hook = new Thread(() -> {
@@ -71,7 +76,7 @@ public final class Main {
             ZomboidFileSystem.instance.setCacheDir(config.cache().toString());
             var catalog = ModCatalog.discover(config.modRoots());
             LoginSession.event("RUNTIME_VALIDATED", build.sha256(), "non-steam");
-            return new LoginSession(config, catalog, stopping).run();
+            return new LoginSession(config, catalog, stopping, goal).run();
         } catch (IOException | IllegalArgumentException | LinkageError error) {
             LoginSession.event("FAILED", error.getClass().getSimpleName());
             System.err.println(error.getMessage());

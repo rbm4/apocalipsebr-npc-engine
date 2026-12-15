@@ -26,6 +26,7 @@ class VanillaServerIT {
     private static final Duration BOOT = Duration.ofMinutes(4);
     private static final Duration SESSION = Duration.ofSeconds(40);
     private static final String ACCOUNT = "npcfixture";
+    private static final String OBSERVER = "npcobserver";
     private static final String REQUIRED_MOD = "npc-fixture-mod";
     private final String password = UUID.randomUUID().toString();
     private final String wrongPassword = UUID.randomUUID().toString();
@@ -67,7 +68,7 @@ class VanillaServerIT {
     }
 
     @Test
-    void forwardsServerModRequirementsToTheLocalCatalog() throws Exception {
+    void validatesModContentAndAdmitsCharacters() throws Exception {
         try (var fixture = startFixture(true)) {
             try (var bot = fixture.bot("missing-mod", fixture.port, password, 0)) {
                 bot.await("NPC_EVENT ACCOUNT_ADMITTED", SESSION);
@@ -83,7 +84,52 @@ class VanillaServerIT {
                 bot.await("NPC_EVENT QUEUE_GRANTED", SESSION);
                 assertEquals(0, bot.exit(SESSION));
             }
+            try (var bot = fixture.runBot("validate-content", "validated-mod", fixture.port, password, 0,
+                    fixture.run.resolve("server-cache/mods"))) {
+                bot.await("NPC_FIXTURE_SHARED_ITEM_LOADED", SESSION);
+                bot.await("NPC_EVENT MODS_LOADED 1", SESSION);
+                bot.await("NPC_EVENT CONTENT_VALIDATED", SESSION);
+                assertEquals(0, bot.exit(SESSION));
+            }
+            Path changed = fixture.run.resolve("changed-mods");
+            stageMod(changed, "0.02");
+            try (var bot = fixture.runBot("join", "checksum-mismatch", fixture.port, password, 0, changed)) {
+                bot.await("NPC_EVENT CHECKSUM_REJECTED lua=true scripts=false animations=true", SESSION);
+                assertNotEquals(0, bot.exit(SESSION));
+                assertFalse(bot.has("NPC_EVENT CONTENT_VALIDATED"));
+                assertFalse(bot.has("NPC_EVENT PROFILE_REQUESTED"));
+            }
+            verifyCharacterAdmission(fixture);
         }
+    }
+
+    private void verifyCharacterAdmission(Fixture fixture) throws Exception {
+        Path mods = fixture.run.resolve("server-cache/mods");
+        try (var first = fixture.runBot("join", "create-character", fixture.port, password, 0, mods)) {
+            first.await("NPC_EVENT CONTENT_VALIDATED", SESSION);
+            first.await("NPC_EVENT CHARACTER_CREATE_SENT", SESSION);
+            first.await("NPC_EVENT PROFILE_AVAILABLE created", SESSION);
+            first.awaitAdmission(SESSION);
+            assertEquals(0, first.exit(SESSION));
+        }
+        fixture.awaitUserLog(ACCOUNT, "fully connected", 1);
+        fixture.awaitUserLog(ACCOUNT, "disconnected player", 1);
+
+        fixture.provision(OBSERVER);
+        try (var existing = fixture.runBot("join", "load-character", fixture.port, password, 40, mods)) {
+            existing.await("NPC_EVENT PROFILE_AVAILABLE existing", SESSION);
+            int onlineId = existing.awaitAdmission(SESSION);
+            assertFalse(existing.has("NPC_EVENT CHARACTER_CREATE_SENT"));
+            fixture.awaitUserLog(ACCOUNT, "fully connected", 2);
+            try (var observer = fixture.runBotAs("join", "observe-character", fixture.port, OBSERVER, password, 5, mods)) {
+                observer.awaitAdmission(SESSION);
+                observer.await("NPC_EVENT CHARACTER_OBSERVED " + onlineId + "\n", SESSION);
+                assertEquals(0, observer.exit(SESSION));
+            }
+            fixture.awaitUserLog(OBSERVER, "fully connected", 1);
+            assertEquals(0, existing.exit(SESSION.plusSeconds(15)));
+        }
+        fixture.awaitUserLog(ACCOUNT, "disconnected player", 2);
     }
 
     private Fixture startFixture(boolean modded) throws Exception {
@@ -97,19 +143,7 @@ class VanillaServerIT {
         assertTrue(Files.isRegularFile(artifact), "Packaged bot is missing");
         Path cache = Files.createDirectories(run.resolve("server-cache"));
         if (modded) {
-            Path mod = Files.createDirectories(cache.resolve("mods/fixture/42"));
-            Files.writeString(mod.resolve("mod.info"), "name=NPC integration fixture\nid=" + REQUIRED_MOD + "\n");
-            Path scripts = Files.createDirectories(mod.resolve("media/scripts"));
-            Files.writeString(scripts.resolve("npc_fixture.txt"), """
-                    module NpcFixture {
-                        item Sample {
-                            DisplayCategory = Material,
-                            ItemType = base:normal,
-                            Weight = 0.01,
-                            Icon = Paperclip,
-                        }
-                    }
-                    """);
+            stageMod(cache.resolve("mods"), "0.01");
         }
         Path settings = Files.createDirectories(cache.resolve("Server"));
         int port;
@@ -128,6 +162,7 @@ class VanillaServerIT {
                 Map=Muldraugh, KY
                 MaxPlayers=4
                 LoginQueueEnabled=true
+                DoLuaChecksum=true
                 RCONPort=0
                 DefaultPort=%d
                 UDPPort=%d
@@ -140,8 +175,7 @@ class VanillaServerIT {
         try {
             fixture.server.await("SteamUtils started without Steam", BOOT);
             fixture.server.await("*** SERVER STARTED ****", BOOT);
-            fixture.server.command("adduser " + ACCOUNT + " " + password);
-            fixture.server.await("User " + ACCOUNT + " created", SESSION);
+            fixture.provision(ACCOUNT);
             return fixture;
         } catch (Exception | AssertionError error) {
             fixture.close();
@@ -151,6 +185,32 @@ class VanillaServerIT {
 
     private static DatagramSocket loopbackSocket() throws IOException {
         return new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+    }
+
+    private static void stageMod(Path root, String weight) throws IOException {
+        Path common = Files.createDirectories(root.resolve("fixture/common"));
+        Path mod = Files.createDirectories(root.resolve("fixture/42"));
+        Files.writeString(mod.resolve("mod.info"), "name=NPC integration fixture\nid=" + REQUIRED_MOD + "\n");
+        for (Path tier : List.of(common, mod)) {
+            Files.createDirectories(tier.resolve("media/AnimSets"));
+            Files.createDirectories(tier.resolve("media/actiongroups"));
+        }
+        Path scripts = Files.createDirectories(mod.resolve("media/scripts"));
+        Files.writeString(scripts.resolve("npc_fixture.txt"), """
+                module NpcFixture {
+                    item Sample {
+                        DisplayCategory = Material,
+                        ItemType = base:normal,
+                        Weight = %s,
+                        Icon = Paperclip,
+                    }
+                }
+                """.formatted(weight));
+        Path lua = Files.createDirectories(common.resolve("media/lua/shared"));
+        Files.writeString(lua.resolve("NpcFixture.lua"), """
+                assert(getScriptManager():FindItem("NpcFixture.Sample"))
+                print("NPC_FIXTURE_SHARED_ITEM_LOADED")
+                """);
     }
 
     private static Path propertyPath(String name) {
@@ -185,13 +245,50 @@ class VanillaServerIT {
         }
 
         private Child bot(String scenario, int destination, String accountPassword, int hold, Path... modRoots) throws IOException {
-            var command = javaCommand("512m");
-            command.addAll(List.of("-cp", artifact + SEP + gameJar, "cloud.apocalipse.pz.npc.Main", "connect"));
+            return runBot("connect", scenario, destination, accountPassword, hold, modRoots);
+        }
+
+        private Child runBot(String action, String scenario, int destination, String accountPassword, int hold,
+                Path... modRoots) throws IOException {
+            return runBotAs(action, scenario, destination, ACCOUNT, accountPassword, hold, modRoots);
+        }
+
+        private Child runBotAs(String action, String scenario, int destination, String username, String accountPassword,
+                int hold, Path... modRoots) throws IOException {
+            var command = javaCommand("connect".equals(action) ? "512m" : "2g");
+            command.addAll(List.of("-cp", artifact + SEP + gameJar, "cloud.apocalipse.pz.npc.Main", action));
             return child(command, scenario, Map.of("NPC_HOST", "127.0.0.1", "NPC_PORT", "" + destination,
-                    "NPC_USERNAME", ACCOUNT, "NPC_PASSWORD", accountPassword,
-                    "NPC_CACHE_DIR", run.resolve(scenario + "-cache").toString(), "NPC_TIMEOUT_SECONDS", "12",
+                    "NPC_USERNAME", username, "NPC_PASSWORD", accountPassword,
+                    "NPC_CACHE_DIR", run.resolve(scenario + "-cache").toString(),
+                    "NPC_TIMEOUT_SECONDS", "join".equals(action) ? "35" : "12",
                     "NPC_HOLD_SECONDS", "" + hold,
                     "NPC_MOD_ROOTS", Stream.of(modRoots).map(Path::toString).collect(Collectors.joining(SEP))));
+        }
+
+        private void provision(String username) throws Exception {
+            server.command("adduser " + username + " " + password);
+            server.await("User " + username + " created", SESSION);
+        }
+
+        private void awaitUserLog(String username, String action, int count) throws Exception {
+            Path logs = run.resolve("server-cache/Logs");
+            String marker = "\"" + username + "\" " + action;
+            long deadline = System.nanoTime() + SESSION.toNanos();
+            while (System.nanoTime() < deadline && server.alive()) {
+                try (var files = Files.list(logs)) {
+                    var records = new ArrayList<String>();
+                    for (Path file : files.filter(path -> path.getFileName().toString().endsWith("_user.txt")).toList()) {
+                        Files.readAllLines(file).stream().filter(line -> line.contains(marker)).forEach(records::add);
+                    }
+                    if (records.size() >= count) {
+                        Files.writeString(run.resolve("character-events.log"), records.get(count - 1) + "\n",
+                                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+                        return;
+                    }
+                }
+                Thread.sleep(100);
+            }
+            fail("Missing server character record " + marker + " occurrence " + count + " in " + logs);
         }
 
         private String awaitConnection(String event, String message, String expectedGuid) throws Exception {
@@ -284,7 +381,7 @@ class VanillaServerIT {
         }
 
         boolean has(String event) throws IOException {
-            return Files.isRegularFile(log) && Files.readString(log).contains(event);
+            return Files.isRegularFile(log) && Files.readString(log).replace("\r\n", "\n").contains(event);
         }
 
         void await(String event, Duration timeout) throws Exception {
@@ -299,6 +396,13 @@ class VanillaServerIT {
             assertTrue(process.waitFor(timeout), () -> "Child process did not exit: " + log);
             output.join(Duration.ofSeconds(5));
             return process.exitValue();
+        }
+
+        int awaitAdmission(Duration timeout) throws Exception {
+            String marker = "NPC_EVENT CHARACTER_ADMITTED ";
+            await(marker, timeout);
+            String line = Files.readAllLines(log).stream().filter(value -> value.startsWith(marker)).findFirst().orElseThrow();
+            return Integer.parseInt(line.substring(marker.length()));
         }
 
         @Override public void close() throws InterruptedException {

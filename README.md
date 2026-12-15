@@ -1,6 +1,6 @@
 # ApocalipseBR NPC Engine
 
-A standalone Java 25 client for the opening Project Zomboid multiplayer handshake. The client uses the original RakNet libraries in non-Steam mode and exits after receiving account admission and a login-queue grant. Project Zomboid and its native libraries are supplied by the local installation.
+A standalone Java 25 client for Project Zomboid multiplayer account and character admission. It uses the original RakNet libraries in non-Steam mode. Project Zomboid and its native libraries are supplied by the local installation.
 
 ## Build against the installed game
 
@@ -14,9 +14,9 @@ Vineflower runs in `generate-sources`. Its cache under `decompiled/` is keyed by
 java -cp "$BOT_JAR:$PZ_GAME_JAR" cloud.apocalipse.pz.npc.Main check-content my-mod /path/to/mods
 ```
 
-Pass roots whose immediate subdirectories are individual mods. The command uses the game's Build 42 metadata reader, expands required dependencies, and applies common and versioned script overrides. The original script parser loads detached definition bodies. `check-content` exercises discovery and parsing without initializing gameplay registries or Lua. A native `ScriptManager` spike could parse the module, but the standalone item bucket raised load errors when asked to register the test item. Full registry bootstrap and content checksum validation remain later milestones.
+Pass roots whose immediate subdirectories are individual mods. The command uses the game's Build 42 metadata reader, expands required dependencies, and applies common and versioned script overrides. `check-content` runs the original parser and produces detached definition bodies. Use `validate-content` for a server-driven load of the actual game registries and checksum exchange.
 
-## Run the handshake
+## Connect to a server
 
 Set `NPC_HOST`, `NPC_USERNAME`, `NPC_PASSWORD`, and `NPC_CACHE_DIR` for a non-Steam server and an ordinary account. Optional variables are `NPC_PORT` (default 16261), `NPC_LOCAL_PORT` (OS-selected by default), `NPC_SERVER_PASSWORD`, `NPC_MOD_ROOTS` (platform path-list separator), `NPC_TIMEOUT_SECONDS` (25), and `NPC_HOLD_SECONDS` (0). Account and server passwords are read from the child environment.
 
@@ -30,7 +30,15 @@ java --enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.mis
   -cp "$BOT_JAR:$PZ_GAME_JAR" cloud.apocalipse.pz.npc.Main connect
 ```
 
-On Windows use `;` between classpath entries and point `java.library.path` at the Windows game directory. The `NPC_EVENT` output distinguishes transport, login, content requirements, queue status, and disconnect. A successful run ends before character admission. `CHECKSUM_PENDING` means checksum validation has not taken place.
+On Windows use `;` between classpath entries and point `java.library.path` at the Windows game directory. Choose the last argument for the desired milestone.
+
+| Command | Completion |
+| --- | --- |
+| `connect` | Account admission and login-queue grant, with discovery of required local mod IDs. |
+| `validate-content` | Native script registry and shared Lua load, then the server confirms matching Lua, script, and animation checksums. |
+| `join` | Content validation followed by admission of the primary character. The client loads an existing live profile or creates a default unemployed character if the slot is empty or the previous character died. The server chooses its spawn and assigns the online player ID. |
+
+The content runtime stages the selected local mods in a fresh directory under `NPC_CACHE_DIR`. It runs shared Lua and includes the client and server Lua files in the native checksum. Client UI Lua and server Lua execution stay outside the headless runtime. A character admission result is available as `NPC_EVENT CHARACTER_ADMITTED <online-id>`. The client can remain connected for `NPC_HOLD_SECONDS` and then disconnects. The server's ordinary player-update timeout still applies during the hold. Character admission is the last milestone, before local world initialization or gameplay.
 
 ## Test against a disposable vanilla server
 
@@ -40,4 +48,4 @@ mvn verify -Pserver-integration -Dpz.it.home=/absolute/path/to/full/dedicated-se
 
 The Windows defaults already select the local Project Zomboid installation. The Linux `pz.it.home` default is `/opt/pzserver`. An explicit `pz.game.jar` must point to the JAR matching the selected runtime's resources and natives.
 
-Failsafe starts a server and the packaged client as separate JVMs, provisions an ordinary account in a disposable cache, and removes `DISPLAY` and `WAYLAND_DISPLAY` from both child environments. It verifies login, queue grant and disconnect against the server's connection records, with additional denial, timeout, server interruption, and required-mod scenarios. Redacted fixture logs are under `target/server-integration/`. Keep the raw `server-cache` directories local because vanilla writes its own logs and account databases there.
+Failsafe starts a server and the packaged client as separate JVMs, provisions ordinary accounts in a disposable cache, and removes `DISPLAY` and `WAYLAND_DISPLAY` from both child environments. It verifies login, queue grant, denial, timeout, interruption, and disconnect. A modded scenario checks a registered item from shared Lua, requires all three checksums to match, and verifies that a changed mod script prevents character admission. The same scenario creates a character, reconnects with the persisted profile, and uses a second ordinary account to observe the first character's server-assigned ID. Redacted fixture logs are under `target/server-integration/`. Keep the raw `server-cache` directories local because vanilla writes its own logs and account databases there.

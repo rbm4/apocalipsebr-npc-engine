@@ -4,10 +4,12 @@ import static zombie.core.raknet.RakNetPeerInterface.*;
 
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig;
 import cloud.apocalipse.pz.npc.content.DefinitionLoader;
+import cloud.apocalipse.pz.npc.content.HeadlessContent;
 import cloud.apocalipse.pz.npc.content.ModCatalog;
 import cloud.apocalipse.pz.npc.protocol.ConnectionDetailsDecoder;
 import cloud.apocalipse.pz.npc.transport.RakNetTransport;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import zombie.core.Core;
@@ -15,22 +17,28 @@ import zombie.core.secure.PZcrypt;
 import zombie.network.PacketTypes.PacketType;
 import zombie.network.ServerWorldDatabase;
 import zombie.network.packets.connection.QueuePacket.MessageType;
+import zombie.network.packets.service.ChecksumPacket;
 
 public final class LoginSession {
+    private static final PrintStream EVENTS = System.out;
     private static final Set<String> DENIALS = Set.of("InvalidUsernamePassword", "UnknownUsername", "AlreadyConnected",
             "ServerFull", "AccessDenied", "Banned", "BannedReason", "ClientVersionMismatch", "WrongAuthenticationMethod",
             "InvalidUsername", "Ping", "UserPasswordRequired");
     private final ConnectionConfig config;
     private final ModCatalog mods;
     private final AtomicBoolean stopping;
+    private final Goal goal;
     private final ConnectionDetailsDecoder details = new ConnectionDetailsDecoder();
     private Stage stage = Stage.CONNECTING;
     private long deadline;
+    private long queueGrantedAt;
+    private CharacterAdmission character;
 
-    public LoginSession(ConnectionConfig config, ModCatalog mods, AtomicBoolean stopping) {
+    public LoginSession(ConnectionConfig config, ModCatalog mods, AtomicBoolean stopping, Goal goal) {
         this.config = config;
         this.mods = mods;
         this.stopping = stopping;
+        this.goal = goal;
     }
 
     public int run() throws IOException, InterruptedException {
@@ -43,7 +51,7 @@ public final class LoginSession {
             deadline = System.nanoTime() + config.timeout().toNanos();
             while (!stopping.get()) {
                 if (System.nanoTime() >= deadline) {
-                    if (stage == Stage.QUEUE_GRANTED) {
+                    if (stage == Stage.HOLDING) {
                         transport.disconnect();
                         event("DISCONNECTED");
                         return 0;
@@ -52,7 +60,9 @@ public final class LoginSession {
                         case CONNECTING -> "TRANSPORT_TIMEOUT";
                         case AUTHENTICATING -> "LOGIN_TIMEOUT";
                         case WAITING_FOR_QUEUE -> "QUEUE_TIMEOUT";
-                        case QUEUE_GRANTED -> throw new AssertionError(stage);
+                        case VALIDATING_CONTENT -> "CHECKSUM_TIMEOUT";
+                        case ADMITTING_CHARACTER -> "CHARACTER_TIMEOUT";
+                        case HOLDING -> throw new AssertionError(stage);
                     }, "deadline-exceeded");
                 }
                 var frame = transport.poll();
@@ -126,6 +136,9 @@ public final class LoginSession {
         if (type == PacketType.GoogleAuthRequest && stage == Stage.AUTHENTICATING) {
             return fail("LOGIN_DENIED", "second-factor-required");
         }
+        if (type == PacketType.Kicked) {
+            return fail(stage == Stage.ADMITTING_CHARACTER ? "CHARACTER_REJECTED" : "SERVER_KICKED", "server-kick");
+        }
         if (type == PacketType.RequestData && stage == Stage.AUTHENTICATING) {
             var update = details.receive(payload);
             if (update.acknowledge()) {
@@ -137,7 +150,10 @@ public final class LoginSession {
                 try {
                     var ordered = mods.resolve(requiredIds);
                     event("CONTENT_RESOLVED", Integer.toString(ordered.size()));
-                    if (!ordered.isEmpty()) {
+                    if (goal != Goal.CONNECTION) {
+                        HeadlessContent.load(config.cache(), ordered);
+                        event("MODS_LOADED", Integer.toString(ordered.size()));
+                    } else if (!ordered.isEmpty()) {
                         event("DEFINITIONS_PARSED", Integer.toString(DefinitionLoader.load(ordered).size()));
                     }
                 } catch (ModCatalog.ContentException error) {
@@ -156,16 +172,57 @@ public final class LoginSession {
             if (message == MessageType.PlaceInQueue) {
                 event("QUEUED", Integer.toString(payload.getByte() & 255));
             } else if (message == MessageType.ConnectionImmediate) {
-                stage = Stage.QUEUE_GRANTED;
-                deadline = System.nanoTime() + config.hold().toNanos();
+                queueGrantedAt = System.nanoTime();
                 event("QUEUE_GRANTED");
+                if (goal != Goal.CONNECTION) {
+                    var checksum = new ChecksumPacket();
+                    checksum.setPacketTotalChecksum();
+                    transport.send(PacketType.Checksum, checksum::write);
+                    stage = Stage.VALIDATING_CONTENT;
+                    deadline = System.nanoTime() + config.timeout().toNanos();
+                    event("CHECKSUM_SENT");
+                } else {
+                    hold();
+                }
+            }
+        }
+        if (type == PacketType.Checksum && stage == Stage.VALIDATING_CONTENT) {
+            if (payload.getShort() != 1) {
+                return fail("CHECKSUM_REJECTED", "unexpected-response");
+            }
+            boolean lua = payload.getBoolean();
+            boolean scripts = payload.getBoolean();
+            boolean animations = payload.getBoolean();
+            if (!lua || !scripts || !animations) {
+                return fail("CHECKSUM_REJECTED", "lua=" + lua + " scripts=" + scripts + " animations=" + animations);
+            }
+            event("CONTENT_VALIDATED");
+            if (goal == Goal.CHARACTER) {
+                character = new CharacterAdmission(config.username(), queueGrantedAt);
+                character.start(transport);
+                stage = Stage.ADMITTING_CHARACTER;
+                deadline = System.nanoTime() + config.timeout().toNanos();
+            } else {
+                hold();
+            }
+        }
+        if (character != null && (stage == Stage.ADMITTING_CHARACTER || stage == Stage.HOLDING)) {
+            switch (character.receive(transport, type, payload)) {
+                case ADVANCED -> deadline = System.nanoTime() + config.timeout().toNanos();
+                case ADMITTED -> hold();
+                case NONE -> { }
             }
         }
         return null;
     }
 
+    private void hold() {
+        stage = Stage.HOLDING;
+        deadline = System.nanoTime() + config.hold().toNanos();
+    }
+
     public static void event(String event, String... details) {
-        System.out.println("NPC_EVENT " + event + (details.length == 0 ? "" : " " + String.join(" ", details)));
+        EVENTS.println("NPC_EVENT " + event + (details.length == 0 ? "" : " " + String.join(" ", details)));
     }
 
     private static int fail(String event, String reason) {
@@ -173,5 +230,7 @@ public final class LoginSession {
         return 1;
     }
 
-    private enum Stage { CONNECTING, AUTHENTICATING, WAITING_FOR_QUEUE, QUEUE_GRANTED }
+    public enum Goal { CONNECTION, CONTENT, CHARACTER }
+
+    private enum Stage { CONNECTING, AUTHENTICATING, WAITING_FOR_QUEUE, VALIDATING_CONTENT, ADMITTING_CHARACTER, HOLDING }
 }

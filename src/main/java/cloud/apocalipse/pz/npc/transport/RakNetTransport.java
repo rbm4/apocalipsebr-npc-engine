@@ -3,7 +3,6 @@ package cloud.apocalipse.pz.npc.transport;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
-import java.util.function.Consumer;
 import zombie.core.network.ByteBufferReader;
 import zombie.core.network.ByteBufferWriter;
 import zombie.core.raknet.RakNetPeerInterface;
@@ -56,12 +55,12 @@ public final class RakNetTransport implements AutoCloseable {
         return guid != 0 && frame.guid() == guid;
     }
 
-    public void send(PacketType type, Consumer<ByteBufferWriter> write) throws IOException {
+    public void send(PacketType type, PacketWriter write) throws IOException {
         outgoing.clear();
         try {
             outgoing.putByte(RakNetPeerInterface.ID_USER_PACKET_ENUM);
             outgoing.putShort(type.getId());
-            write.accept(outgoing);
+            write.write(outgoing);
             outgoing.flip();
             int status = peer.Send(outgoing.bb, type.packetPriority, type.packetReliability, type.orderingChannel, guid, false);
             if (status <= 0) {
@@ -70,6 +69,11 @@ public final class RakNetTransport implements AutoCloseable {
         } finally {
             Arrays.fill(outgoing.bb.array(), 0, outgoing.bb.limit(), (byte) 0);
         }
+    }
+
+    @FunctionalInterface
+    public interface PacketWriter {
+        void write(ByteBufferWriter packet) throws IOException;
     }
 
     public void disconnect() {

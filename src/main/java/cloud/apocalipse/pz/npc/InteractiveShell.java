@@ -131,8 +131,8 @@ final class InteractiveShell {
                 System.out.println("Unknown command or invalid arguments. Type help for available commands.");
                 continue;
             }
-            if (transport == Transport.COMPANION && !List.of("connect", "validate-content", "engine").contains(command.action())) {
-                System.out.println("Companion commands are connect, validate-content and engine. Use RakNet for character and world commands.");
+            if (transport == Transport.COMPANION && !List.of("connect", "validate-content", "stream-world", "engine").contains(command.action())) {
+                System.out.println("Companion commands are connect, validate-content, stream-world and engine. Use RakNet for character and world commands.");
                 continue;
             }
             int status = execute(command, credentials, active);
@@ -214,7 +214,8 @@ final class InteractiveShell {
         if (transport == Transport.COMPANION) {
             System.out.println("  connect          Authenticate the NPC host and run a bounded TLS probe");
             System.out.println("  validate-content Synchronize and validate the server mods and native registries");
-            System.out.println("  engine           Validate content, acquire a visible companion character and keep its lease active");
+            System.out.println("  stream-world     Reconstruct and validate the actor's streamed world");
+            System.out.println("  engine           Validate content, acquire a character and maintain its streamed world");
             System.out.println("  help             Show this help");
             System.out.println("  exit             Quit the shell");
             return;

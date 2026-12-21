@@ -271,15 +271,20 @@ Each milestone ends at an independently verifiable result. The initial handshake
 | M5 — Delegated zombie coexistence | Explicit grants/handoff, accepted updates, ordinary client coexistence and owner cleanup. | Bind native zombie simulation to granted entities and publish validated updates while walking and interacting. | Server-confirmed motion with exclusive delegation, handoff and cleanup under simultaneous ordinary-player activity. |
 | M6 — Recovery and deployment | Reconnect/drain policy, persistent profile and effect reconciliation, metrics and resource limits. | Supervision, cache reuse, Linux runtime, fresh baselines and safe shutdown. | Repeat gameplay on Linux against a patched Steam-enabled server and recover from host/server loss within agreed resource limits. |
 
-### Immediate next implementation session — M0 and M1
+### M5 implementation and acceptance
 
-1. Resolve the shared runtime fingerprint. Verify the patches agent packages and starts under that exact build in an isolated fixture.
-2. Write the initial wire specification for handshake, version negotiation, errors, liveness and closure, including host identity and one future bot allowance.
-3. Add the dedicated agent listener module and production lifecycle hooks with explicit readiness, authorization, resource bounds and shutdown.
-4. Add the NPC engine companion connector and select it through configuration at initialization.
-5. Extend the integration fixture to launch the original server plus packaged agent. Verify successful and denied host sessions, cleanup and vanilla regression. Exercise the opt-in Steam-enabled server lane before declaring Steam coexistence.
+[Companion protocol v10](npc-companion-protocol-v10.md) carries an actor-bound exchange of zombie movement reports and a complete authority list. The client reuses `CoexistenceSession` for native snapshot loading, pathfinding and zombie updates. The patched server registers exclusive, expiring grants and checks its actual native owner, the streamed view and each proposed step before applying movement. Native ordinary-player relevance takes priority. Server-side NPC encounters and combat stay under existing server authority. Active client gameplay emits local movement, player update, tick and native zombie callbacks. The connected server continues running its own mod loop.
 
-The M1 gate is a mutually authenticated, version-negotiated host connection with observable server-side session ownership and cleanup. Content distribution is M2. Actor admission and local simulation follow the subsequent gates. Native inventory, equipment and additional gameplay-mod actions resume after the existing movement/door and zombie capabilities work through the production connection path.
+The remaining live M5 gate exercises server-confirmed zombie displacement as the bot opens and crosses a door, then brings an ordinary client into relevance to verify handoff, omission of the old grant, rejection of stale updates, and native observer motion. Move that player out of relevance and exercise a fresh grant. Repeat with a closed socket, a timed-out host, an unloaded chunk and orderly shutdown. Inspect the authoritative zombie ID and coordinates on the server in addition to the companion's movement and release events.
+
+### Bot accounts and mod cycle parity
+
+1. **Account admission.** Configure a server-owned binding from API key ID to a dedicated account username. The agent resolves the canonical username and checks its role in the ordinary account registry. Dedicated bot usernames are reserved for the companion transport, and slot 0 is the persistent player slot. The actor's native online ID is scoped to its lease.
+2. **Player persistence.** The companion uses the existing `PlayerRuntime`, `PlayerSync`, and `PlayerMutations` path. It reconstructs existing bodies from relational profiles and waits for the ordinary creation receipt for a new life. Live observation shares the native player mutation traversal budget. Retiring the body stages a final snapshot through the player journal, and reconnects honor the pending-write gate.
+3. **Mod cycles.** The v10 command exchange routes a bounded Lua request to an explicitly registered server handler with the leased player. The correlated result arrives through the client `OnServerCommand` callback. The isolated fixture runs an idle streamed client, verifies a rejected route, observes an independently advanced server tick, mutates thirst and inventory on the server, force-stops the host, and checks the restore after a dedicated server restart with the same world and PostgreSQL database. It also exercises the reserved native username and a host key with no account binding.
+The isolated `verifiesModCyclesAndRestoresPlayerAccount` fixture passed on Windows with original Build 42.23.0, Java 25 and a non-Steam dedicated server backed by temporary PostgreSQL 14. It exercised a forced host loss and a restart of the same server world. A query with the engine database role returned the same slot-zero character UUID before and after restart, with thirst `0.375` and one `Base.Pencil`. The restored client observed both values in its native profile and through the Lua command round trip.
+
+4. **Gameplay gate.** With the isolated checks passing, exercise the live door and zombie acceptance scenarios against the patched runtime. Steam observation, handoff under simultaneous ordinary-player activity, and Linux deployment remain runtime acceptance lanes. Additional gameplay subsystems follow those checks.
 
 ## References
 

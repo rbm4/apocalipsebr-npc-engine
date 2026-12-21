@@ -1,6 +1,7 @@
 package cloud.apocalipse.pz.npc.world;
 
 import cloud.apocalipse.pz.npc.session.LoginSession;
+import cloud.apocalipse.pz.companion.Wire;
 import cloud.apocalipse.pz.npc.transport.RakNetTransport;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -28,7 +29,7 @@ import zombie.iso.objects.IsoDoor;
 import zombie.network.PacketTypes.PacketType;
 import zombie.network.packets.NotRequiredInZipPacket.Result;
 
-/** Owns one bounded window of native chunks around the primary character's admission position. */
+/** Owns one bounded window of native chunks for the primary character. */
 public final class WorldStream implements AutoCloseable {
     private static final int WIDTH = 8;
     private static final int MAX_EXPANDED = 8 * 1024 * 1024;
@@ -37,7 +38,7 @@ public final class WorldStream implements AutoCloseable {
 
     private final IsoCell cell;
     private final IsoChunkMap map;
-    private final Position center;
+    private Position center;
     private final boolean fullWindow;
     private final Map<Position, Transfer> window = new LinkedHashMap<>();
     private final List<Deferred> deferred = new ArrayList<>();
@@ -75,6 +76,36 @@ public final class WorldStream implements AutoCloseable {
 
     public List<IsoChunk> loadedChunks() {
         return window.values().stream().map(transfer -> transfer.chunk).filter(java.util.Objects::nonNull).toList();
+    }
+
+    public void recenterCompanion(Wire.ChunkPosition next) throws IOException {
+        for (var iterator = window.values().iterator(); iterator.hasNext();) {
+            var transfer = iterator.next();
+            var position = transfer.position;
+            if (next.contains(new Wire.ChunkPosition(position.x(), position.y()))) continue;
+            if (transfer.chunk != null) {
+                unload(transfer.chunk);
+                LoginSession.event("CHUNK_UNLOADED", position.x() + " " + position.y());
+            }
+            iterator.remove();
+        }
+
+        center = new Position(next.x(), next.y());
+        map.worldX = next.x();
+        map.worldY = next.y();
+        // Reset the native map's cached tile bounds without starting vanilla chunk generation.
+        map.SwapChunkBuffers();
+        for (var transfer : window.values()) {
+            if (transfer.chunk != null && !map.setChunkDirect(transfer.chunk, false)) {
+                throw new IOException("Native cell could not retain chunk " + transfer.position);
+            }
+        }
+        doorUpdates.clear();
+        for (int y = next.y() - Wire.WORLD_RADIUS; y <= next.y() + Wire.WORLD_RADIUS; y++) {
+            for (int x = next.x() - Wire.WORLD_RADIUS; x <= next.x() + Wire.WORLD_RADIUS; x++) {
+                window.computeIfAbsent(new Position(x, y), Transfer::new);
+            }
+        }
     }
 
     public void reloadCenter() throws IOException {
@@ -196,10 +227,8 @@ public final class WorldStream implements AutoCloseable {
                 retry(transfer, "invalid-chunk-header");
                 return;
             }
-            var chunk = new IsoChunk(cell);
-            chunk.assignLoadID();
-            if (!chunk.LoadFromBuffer(position.x(), position.y(), buffer)) {
-                chunk.resetForStore();
+            var chunk = decode(position, buffer);
+            if (chunk == null) {
                 if (Math.abs(position.x() - center.x()) <= 1 && Math.abs(position.y() - center.y()) <= 1) {
                     retry(transfer, "native-decode");
                 } else if (!transfer.wire.retry(System.nanoTime())) {
@@ -208,17 +237,118 @@ public final class WorldStream implements AutoCloseable {
                 }
                 return;
             }
-            chunk.loadInWorldStreamerThread();
-            chunk.refs.add(map);
-            if (!map.setChunkDirect(chunk, false)) {
-                throw new IOException("Native cell could not integrate chunk " + position);
-            }
-            transfer.chunk = chunk;
+            install(transfer, chunk);
             transfer.wire.clear();
             requestObjectState(transport, position);
             LoginSession.event("CHUNK_LOADED", position.x() + " " + position.y() + " " + data.length);
         }
     }
+
+    private IsoChunk decode(Position position, ByteBuffer buffer) {
+        var chunk = new IsoChunk(cell);
+        chunk.assignLoadID();
+        if (!chunk.LoadFromBuffer(position.x(), position.y(), buffer)) {
+            chunk.resetForStore();
+            return null;
+        }
+        chunk.loadInWorldStreamerThread();
+        return chunk;
+    }
+
+    private void install(Transfer transfer, IsoChunk chunk) throws IOException {
+        chunk.refs.add(map);
+        if (!map.setChunkDirect(chunk, false)) throw new IOException("Native cell could not integrate chunk " + transfer.position);
+        transfer.chunk = chunk;
+    }
+
+    /** Apply a companion snapshot containing the same native chunk and object-state bodies as RakNet. */
+    public void applyCompanionSnapshot(int x, int y, String digest, byte[] compressed, byte[] objects) throws IOException {
+        var transfer = window.get(new Position(x, y));
+        if (transfer == null) throw new IOException("Snapshot outside local view");
+        byte[] data;
+        try {
+            data = inflate(compressed);
+        } catch (DataFormatException failure) {
+            throw new IOException("Invalid companion chunk compression", failure);
+        }
+        if (!Wire.chunkDigest(data, objects).equals(digest)) throw new IOException("Companion chunk digest mismatch");
+        var buffer = ByteBuffer.wrap(data);
+        if (!IsoChunk.validateByteBufferHeader(buffer)) throw new IOException("Invalid native chunk header");
+        var chunk = decode(transfer.position, buffer);
+        if (chunk == null) throw new IOException("Native chunk decode failed at " + transfer.position);
+        boolean replacing = transfer.chunk != null;
+        var oldDoors = ready && replacing ? doors(transfer.chunk) : Map.<DoorKey, Boolean>of();
+        if (transfer.chunk != null) {
+            doorUpdates.clear();
+            unload(transfer.chunk);
+        }
+        install(transfer, chunk);
+        transfer.missing = false;
+        transfer.companionObjects = objects;
+        if (ready) {
+            chunk.loadInMainThread();
+            applyCompanionObjects(transfer);
+            for (var door : doors(chunk).entrySet()) {
+                Boolean before = oldDoors.get(door.getKey());
+                if (before != null && !before.equals(door.getValue())) {
+                    var key = door.getKey();
+                    LoginSession.event("DOOR_SYNCED", key.x() + " " + key.y() + " " + key.z() + " " + key.index() + " " + door.getValue());
+                }
+            }
+            if (replacing) LoginSession.event("CHUNK_REFRESHED", x + " " + y);
+            else LoginSession.event("CHUNK_LOADED", x + " " + y + " " + data.length);
+        } else {
+            LoginSession.event("CHUNK_LOADED", x + " " + y + " " + data.length);
+            completeCompanionWindow();
+        }
+    }
+
+    public void applyCompanionMissing(int x, int y) throws IOException {
+        var position = new Position(x, y);
+        var transfer = window.get(position);
+        if (transfer == null || position.equals(center)) throw new IOException("Missing required companion chunk " + position);
+        if (transfer.chunk != null) {
+            unload(transfer.chunk);
+            transfer.chunk = null;
+            doorUpdates.clear();
+        }
+        if (!transfer.missing) LoginSession.event("CHUNK_UNAVAILABLE", x + " " + y);
+        transfer.missing = true;
+        transfer.objectBaseline = false;
+        transfer.companionObjects = null;
+        completeCompanionWindow();
+    }
+
+    private void completeCompanionWindow() throws IOException {
+        if (!ready && window.values().stream().allMatch(t -> t.chunk != null || t.missing)) publishReady();
+    }
+
+    private void applyCompanionObjects(Transfer transfer) throws IOException {
+        if (transfer.companionObjects == null) return;
+        transfer.chunk.loadObjectState(ChunkObjectBaseline.readMatched(ByteBuffer.wrap(transfer.companionObjects), transfer.chunk));
+        transfer.companionObjects = null;
+        transfer.objectBaseline = true;
+    }
+
+    private static Map<DoorKey, Boolean> doors(IsoChunk chunk) {
+        var result = new LinkedHashMap<DoorKey, Boolean>();
+        for (int z = chunk.getMinLevel(); z <= chunk.getMaxLevel(); z++) {
+            for (int y = 0; y < WIDTH; y++) {
+                for (int x = 0; x < WIDTH; x++) {
+                    var square = chunk.getGridSquare(x, y, z);
+                    if (square == null) continue;
+                    for (int i = 0; i < square.getObjects().size(); i++) {
+                        if (square.getObjects().get(i) instanceof IsoDoor door) {
+                            result.put(new DoorKey(square.x, square.y, z, i), door.isOpen());
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private record DoorKey(int x, int y, int z, int index) { }
 
     private static byte[] inflate(byte[] compressed) throws DataFormatException, IOException {
         var inflater = new Inflater();
@@ -254,6 +384,7 @@ public final class WorldStream implements AutoCloseable {
         for (var transfer : window.values()) {
             if (transfer.chunk != null) {
                 transfer.chunk.loadInMainThread();
+                applyCompanionObjects(transfer);
             }
         }
         ready = true;
@@ -330,6 +461,20 @@ public final class WorldStream implements AutoCloseable {
 
     public record DoorUpdate(long revision, boolean open, short actorId) { }
     public DoorUpdate doorUpdate(IsoDoor door) { return doorUpdates.get(door); }
+
+    public void applyCompanionDoor(Wire.DoorRequest request, byte[] bytes) throws IOException {
+        if (bytes.length != Wire.DOOR_STATE_BYTES) throw new IOException("Invalid companion door state size");
+        var buffer = ByteBuffer.wrap(bytes);
+        if (buffer.getInt(0) != request.x() || buffer.getInt(4) != request.y() || buffer.getInt(8) != request.z()
+                || Byte.toUnsignedInt(buffer.get(12)) != request.index() || buffer.get(13) != 1
+                || buffer.get(16) != (request.open() ? 1 : 0) || buffer.getShort(25) != request.actorId()
+                || buffer.get(27) != 0) {
+            throw new IOException("Companion door state did not match the request");
+        }
+        var packet = new ByteBufferReader(buffer);
+        objectDelta(packet);
+        if (packet.remaining() != 0) throw new IOException("Could not apply companion door state");
+    }
     public boolean hasObjectBaseline(IsoDoor door) {
         var transfer = window.get(Position.atTile((int)door.getX(), (int)door.getY()));
         return transfer != null && transfer.objectBaseline;
@@ -421,6 +566,7 @@ public final class WorldStream implements AutoCloseable {
         private final Set<Integer> liveDoors = new HashSet<>();
         private boolean missing;
         private boolean objectBaseline;
+        private byte[] companionObjects;
         private IsoChunk chunk;
 
         private Transfer(Position position) { this.position = position; }

@@ -8,9 +8,10 @@ import zombie.core.network.ByteBufferWriter;
 import zombie.core.raknet.RakNetPeerInterface;
 import zombie.core.secure.PZcrypt;
 import zombie.network.PacketTypes.PacketType;
+import zombie.network.packets.character.PlayerPacket;
 
 /** All Java-side peer and buffer operations belong to the session thread. */
-public final class RakNetTransport implements AutoCloseable {
+public final class RakNetTransport implements AutoCloseable, MovementTransport {
     private final RakNetPeerInterface peer;
     private final ByteBufferReader incoming = new ByteBufferReader(ByteBuffer.allocate(1_000_000));
     private final ByteBufferWriter outgoing = new ByteBufferWriter(ByteBuffer.allocate(65_536));
@@ -70,6 +71,10 @@ public final class RakNetTransport implements AutoCloseable {
         } finally {
             Arrays.fill(outgoing.bb.array(), 0, outgoing.bb.limit(), (byte) 0);
         }
+    }
+
+    @Override public void sendMovement(PlayerPacket update) throws IOException {
+        send(PacketType.PlayerUpdateReliable, update::write);
     }
 
     void sendNative(ByteBuffer frame, int priority, int reliability, byte ordering) throws IOException {

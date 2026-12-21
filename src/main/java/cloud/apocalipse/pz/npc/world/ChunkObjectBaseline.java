@@ -14,6 +14,27 @@ final class ChunkObjectBaseline {
         return (square & 0xffff) << 16 | index & 0xffff;
     }
 
+    /** A companion snapshot and its native object state were captured on the same server tick. */
+    static ByteBuffer readMatched(ByteBuffer input, zombie.iso.IsoChunk chunk) throws IOException {
+        var baseline = read(input, Set.of());
+        if (baseline.remaining() != input.remaining()) throw new IOException("Trailing companion object-state bytes");
+        var check = baseline.duplicate();
+        for (short slot = check.getShort(); slot != -1; slot = check.getShort()) {
+            int index = check.getShort();
+            int hash = check.getInt();
+            int length = check.getShort();
+            if (slot < 0 || index < 0) throw new IOException("Invalid companion object-state slot");
+            int z = slot / 64;
+            var square = chunk.getGridSquare(slot % 8, (slot % 64) / 8, z);
+            if (square == null || index >= square.getObjects().size()
+                    || square.getObjects().get(index).getObjectName().hashCode() != hash) {
+                throw new IOException("Companion object-state baseline does not match reconstructed chunk " + chunk.wx + " " + chunk.wy);
+            }
+            check.position(check.position() + length);
+        }
+        return baseline;
+    }
+
     static ByteBuffer read(ByteBuffer input, Set<Integer> liveDoors) throws IOException {
         var source = input.slice();
         source.limit(Math.min(source.remaining(), MAX_BYTES));

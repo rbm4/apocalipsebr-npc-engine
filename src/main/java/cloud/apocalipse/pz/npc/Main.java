@@ -60,7 +60,7 @@ public final class Main {
                     };
                     int status = connect(build, goal, System.getenv());
                     // The game's asset loader owns non-daemon workers in the simulation process.
-                    if (status != 0 || goal.simulatesZombies() || (goal == LoginSession.Goal.CONTENT
+                    if (status != 0 || goal.simulatesZombies() || ((goal == LoginSession.Goal.CONTENT || goal == LoginSession.Goal.WORLD)
                             && ConnectionConfig.Transport.fromEnvironment(System.getenv()) == ConnectionConfig.Transport.COMPANION)) {
                         System.exit(status);
                     }
@@ -87,12 +87,13 @@ public final class Main {
         Runtime.getRuntime().addShutdownHook(hook);
         try {
             if (ConnectionConfig.Transport.fromEnvironment(environment) == ConnectionConfig.Transport.COMPANION) {
-                if (goal != LoginSession.Goal.CONNECTION && goal != LoginSession.Goal.ENGINE && goal != LoginSession.Goal.CONTENT) {
-                    throw new IllegalArgumentException("Companion mode currently supports engine, validate-content and connect");
+                if (goal != LoginSession.Goal.CONNECTION && goal != LoginSession.Goal.ENGINE && goal != LoginSession.Goal.CONTENT && goal != LoginSession.Goal.WORLD) {
+                    throw new IllegalArgumentException("Companion mode currently supports engine, stream-world, validate-content and connect");
                 }
                 var config = ConnectionConfig.Companion.fromEnvironment(environment);
                 LoginSession.event("RUNTIME_VALIDATED", build.sha256(), "companion");
-                new CompanionConnection(config, build, stopping).run(goal == LoginSession.Goal.ENGINE, goal != LoginSession.Goal.CONNECTION);
+                new CompanionConnection(config, build, stopping).run(goal == LoginSession.Goal.ENGINE || goal == LoginSession.Goal.WORLD, goal != LoginSession.Goal.CONNECTION,
+                        goal == LoginSession.Goal.ENGINE, goal == LoginSession.Goal.ENGINE && config.hold().isZero());
                 return 0;
             }
             var config = ConnectionConfig.fromEnvironment(environment);

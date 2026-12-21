@@ -1,0 +1,278 @@
+package cloud.apocalipse.pz.npc.session;
+
+import cloud.apocalipse.pz.companion.Wire;
+import cloud.apocalipse.pz.companion.ModWire;
+import se.krka.kahlua.vm.JavaFunction;
+import cloud.apocalipse.pz.companion.ZombieWire;
+import cloud.apocalipse.pz.npc.world.WorldBootstrap;
+import cloud.apocalipse.pz.npc.world.WorldStream;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import zombie.core.network.ByteBufferReader;
+import zombie.Lua.LuaEventManager;
+
+/** One actor-bound native view. Every network response is applied on its owning session thread. */
+public final class CompanionWorldSession implements AutoCloseable {
+    private static final class Chunk {
+        final int x;
+        final int y;
+        String digest = "";
+        Chunk(int x, int y) { this.x = x; this.y = y; }
+    }
+
+    private final Wire.ActorBaseline actor;
+    private final CharacterAdmission.Spawn spawn;
+    private final CharacterAdmission.Profile profile;
+    private final WorldStream world;
+    private final List<Chunk> chunks = new ArrayList<>();
+    private Wire.ChunkPosition center;
+    private WalkingSession localActor;
+    private GameplaySession gameplay;
+    private CoexistenceSession coexistence;
+    private long ticks;
+    private volatile ModWire.Command pendingMod;
+    private Object previousModSender;
+    private JavaFunction modSender;
+    private volatile Wire.MovementRequest pendingMovement;
+    private volatile Wire.DoorRequest pendingDoor;
+    private int cursor;
+    private int changed;
+    private boolean waiting;
+    private long sweepStarted = System.nanoTime();
+
+    public CompanionWorldSession(Wire.ActorBaseline actor, DataInputStream baseline) throws IOException {
+        this.actor = actor;
+        if (baseline.readShort() != actor.onlineId()) throw new IOException("World baseline belongs to another actor");
+        String map = baseline.readUTF();
+        int version = baseline.readInt();
+        int bareHands = baseline.readInt();
+        byte[] nativeWorld = Wire.readBytes(baseline, Wire.MAX_CHUNK_BYTES);
+        byte[] nativeProfile = Wire.readBytes(baseline, Wire.MAX_CHUNK_BYTES);
+        Wire.requireEnd(baseline);
+        if (map.isBlank() || version != zombie.iso.IsoWorld.getWorldVersion() || nativeWorld.length == 0 || nativeProfile.length == 0
+                || zombie.iso.IsoChunkMap.chunkGridWidth != 2 * Wire.WORLD_RADIUS + 1) {
+            throw new IOException("Incompatible companion world or actor baseline");
+        }
+        WorldBootstrap.readServerWorld(map, new ByteBufferReader(ByteBuffer.wrap(nativeWorld)));
+        spawn = new CharacterAdmission.Spawn(actor.x(), actor.y(), actor.z(), actor.onlineId(), bareHands);
+        profile = new CharacterAdmission.Profile(version, ByteBuffer.wrap(nativeProfile));
+        int tileX = (int) Math.floor(actor.x());
+        int tileY = (int) Math.floor(actor.y());
+        world = new WorldStream(tileX, tileY, true);
+        center = Wire.ChunkPosition.at(actor.x(), actor.y());
+        int cx = center.x();
+        int cy = center.y();
+        chunks.add(new Chunk(cx, cy));
+        for (int dy = -Wire.WORLD_RADIUS; dy <= Wire.WORLD_RADIUS; dy++) {
+            for (int dx = -Wire.WORLD_RADIUS; dx <= Wire.WORLD_RADIUS; dx++) {
+                if (dx != 0 || dy != 0) chunks.add(new Chunk(cx + dx, cy + dy));
+            }
+        }
+        LoginSession.event("WORLD_BASELINE_LOADED", "actor=" + actor.onlineId(), "chunks=" + chunks.size());
+    }
+
+    public Wire.ChunkQuery query() {
+        var next = chunks.get(cursor);
+        return new Wire.ChunkQuery(actor.onlineId(), next.x, next.y, next.digest);
+    }
+
+    public boolean ready() { return localActor != null; }
+    public long sweepStarted() { return sweepStarted; }
+
+    public void startCycles(boolean gameplayEnabled) throws IOException {
+        if (gameplayEnabled) {
+            gameplay = new GameplaySession(world, localActor, request -> pendingDoor = request);
+            coexistence = CoexistenceSession.companion(world, localActor);
+        }
+        var env = zombie.Lua.LuaManager.env;
+        previousModSender = env.rawget("ApocBRCompanionSendCommand");
+        modSender = (frame, count) -> {
+            if (count != 3 || pendingMod != null
+                    || !(frame.get(0) instanceof String module) || !(frame.get(1) instanceof String command)
+                    || !(frame.get(2) instanceof String payload)) return frame.push(false);
+            try {
+                pendingMod = new ModWire.Command(actor.onlineId(), module, command, payload);
+                return frame.push(true);
+            } catch (IllegalArgumentException invalid) {
+                return frame.push(false);
+            }
+        };
+        env.rawset("ApocBRCompanionSendCommand", modSender);
+    }
+
+    public void tickCycles() throws IOException {
+        if (coexistence != null) coexistence.tickCompanion();
+        var player = localActor.actor();
+        float x = player.getX(), y = player.getY();
+        if (gameplay != null && pendingMovement == null && pendingDoor == null) gameplay.tick(update -> {
+            var prediction = update.prediction;
+            pendingMovement = new Wire.MovementRequest(actor.onlineId(), prediction.type, prediction.x, prediction.y,
+                    prediction.z, prediction.direction, prediction.moveDirection, prediction.speed, prediction.distance,
+                    update.booleanVariables);
+        });
+        if (player.getX() != x || player.getY() != y) LuaEventManager.triggerEvent("OnPlayerMove", player);
+        LuaEventManager.triggerEvent("OnPlayerUpdate", player);
+        LuaEventManager.triggerEvent("OnTick", (double) ++ticks);
+    }
+
+    public ZombieWire.Request zombieReport() { return coexistence.companionReport(); }
+
+    public void applyZombies(ZombieWire.Result result, long sentAt) throws IOException {
+        coexistence.applyCompanionGrants(result, sentAt);
+    }
+
+    public ModWire.Command pendingMod() { return pendingMod; }
+
+    public void confirmMod(ModWire.Command command, ModWire.Result result) throws IOException {
+        if (command != pendingMod) throw new IOException("Unexpected companion mod reply");
+        pendingMod = null;
+        var args = zombie.Lua.LuaManager.platform.newTable();
+        args.rawset("accepted", result.accepted());
+        args.rawset("payload", result.payload());
+        LuaEventManager.triggerEvent("OnServerCommand", command.module(), command.command(), args);
+    }
+
+    public Wire.MovementRequest pendingMovement() { return pendingMovement; }
+
+    public Wire.DoorRequest pendingDoor() { return pendingDoor; }
+
+    public void confirmDoor(byte[] state) throws IOException {
+        var request = pendingDoor;
+        if (request == null) throw new IOException("Unexpected companion door result");
+        if (state.length != 0) world.applyCompanionDoor(request, state);
+        gameplay.confirmCompanionDoor(state.length != 0);
+        pendingDoor = null;
+    }
+
+    public void confirmMovement(Wire.MovementResult result) throws IOException {
+        var sent = pendingMovement;
+        if (sent == null || result.actorId() != actor.onlineId()) throw new IOException("Unexpected companion movement result");
+        if (result.status() == Wire.MovementStatus.CORRECTED) {
+            if (world.cell().getGridSquare(result.x(), result.y(), result.z()) == null) {
+                throw new IOException("Movement correction is outside the streamed world");
+            }
+            LoginSession.event("COMPANION_MOVEMENT_CORRECTED", Short.toString(actor.onlineId()),
+                    Float.toString(result.x()), Float.toString(result.y()), Float.toString(result.z()));
+            localActor.reconcilePosition(result.x(), result.y(), result.z());
+            localActor.reportCorrection();
+            gameplay.interrupt("server-correction");
+            recenter(Wire.ChunkPosition.at(result.x(), result.y()));
+            pendingMovement = null;
+            return;
+        }
+        if (result.x() != sent.x() || result.y() != sent.y() || result.z() != sent.z()) {
+            throw new IOException("Accepted companion movement does not match the requested position");
+        }
+        LoginSession.event("COMPANION_MOVEMENT_ACCEPTED", Short.toString(actor.onlineId()), Float.toString(result.x()),
+                Float.toString(result.y()), Float.toString(result.z()), Float.toString(sent.speed()));
+        recenter(Wire.ChunkPosition.at(result.x(), result.y()));
+        if (localActor.arrived()) LoginSession.event("ENGINE_MOVEMENT_COMPLETE");
+        pendingMovement = null;
+    }
+
+    private void recenter(Wire.ChunkPosition next) throws IOException {
+        if (center.equals(next)) return;
+        if (coexistence != null) coexistence.dropOutside(next);
+        world.recenterCompanion(next);
+        var retained = new HashSet<Wire.ChunkPosition>();
+        for (int i = 0; i < chunks.size();) {
+            var chunk = chunks.get(i);
+            var position = new Wire.ChunkPosition(chunk.x, chunk.y);
+            if (next.contains(position)) {
+                retained.add(position);
+                i++;
+            } else {
+                chunks.remove(i);
+                if (i < cursor) cursor--;
+            }
+        }
+        // Insert the new edge ahead of the remaining sweep while keeping its current progress.
+        int nextCursor = cursor;
+        for (int y = next.y() - Wire.WORLD_RADIUS; y <= next.y() + Wire.WORLD_RADIUS; y++) {
+            for (int x = next.x() - Wire.WORLD_RADIUS; x <= next.x() + Wire.WORLD_RADIUS; x++) {
+                if (!retained.contains(new Wire.ChunkPosition(x, y))) chunks.add(nextCursor++, new Chunk(x, y));
+            }
+        }
+        LoginSession.event("WORLD_RECENTERED", center.x() + " " + center.y() + " " + next.x() + " " + next.y(),
+                "retained=" + retained.size(), "added=" + (chunks.size() - retained.size()));
+        center = next;
+    }
+
+    public boolean apply(DataInputStream response) throws IOException {
+        var chunk = chunks.get(cursor);
+        if (response.readInt() != chunk.x || response.readInt() != chunk.y) throw new IOException("Unexpected world chunk coordinates");
+        var status = Wire.ChunkStatus.read(response.readUnsignedByte());
+        switch (status) {
+            case WAITING -> waiting = true;
+            case UNCHANGED -> {
+                if (chunk.digest.isEmpty()) throw new IOException("Server omitted a required chunk baseline");
+            }
+            case MISSING -> {
+                if (coexistence != null) coexistence.dropChunk(chunk.x, chunk.y);
+                world.applyCompanionMissing(chunk.x, chunk.y);
+                if (!chunk.digest.isEmpty()) changed++;
+                chunk.digest = "";
+            }
+            case SNAPSHOT -> {
+                String digest = response.readUTF();
+                byte[] bytes = Wire.readBytes(response, Wire.MAX_CHUNK_BYTES + 64 * 1024);
+                byte[] objects = Wire.readBytes(response, Wire.MAX_OBJECT_BYTES);
+                if (coexistence != null) coexistence.dropChunk(chunk.x, chunk.y);
+                if (localActor != null) localActor.detachForWorldRefresh();
+                world.applyCompanionSnapshot(chunk.x, chunk.y, digest, bytes, objects);
+                if (localActor != null) localActor.reattachAfterWorldRefresh();
+                chunk.digest = digest;
+                changed++;
+            }
+        }
+        Wire.requireEnd(response);
+        if (world.ready() && localActor == null) {
+            localActor = new WalkingSession(world.cell(), actor.name(), spawn, profile, null);
+            LoginSession.event("LOCAL_ACTOR_READY", Short.toString(actor.onlineId()));
+        }
+        if (++cursor == chunks.size()) {
+            cursor = 0;
+            if (!waiting && ready()) {
+                LoginSession.event("WORLD_SYNCED", "chunks=" + world.loadedChunks().size(), "changed=" + changed);
+                sweepStarted = System.nanoTime();
+                changed = 0;
+                return true;
+            }
+            waiting = false;
+            changed = 0;
+        }
+        return false;
+    }
+
+    public void applyClock(DataInputStream response) throws IOException {
+        var reader = new ByteBufferReader(ByteBuffer.wrap(response.readAllBytes()));
+        zombie.GameTime.getInstance().load(reader);
+        if (reader.remaining() != 0) throw new IOException("Trailing world clock data");
+        LoginSession.event("WORLD_TIME_SYNCED", Double.toString(zombie.GameTime.getInstance().getWorldAgeHours()));
+    }
+
+    @Override public void close() {
+        if (modSender != null && zombie.Lua.LuaManager.env.rawget("ApocBRCompanionSendCommand") == modSender) {
+            zombie.Lua.LuaManager.env.rawset("ApocBRCompanionSendCommand", previousModSender);
+        }
+        pendingMod = null;
+        try {
+            try {
+                if (gameplay != null) gameplay.close();
+            } finally {
+                try {
+                    if (coexistence != null) coexistence.close();
+                } finally {
+                    if (localActor != null) localActor.close();
+                }
+            }
+        } finally {
+            world.close();
+            LoginSession.event("WORLD_RELEASED");
+        }
+    }
+}

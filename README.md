@@ -1,6 +1,6 @@
 # ApocalipseBR NPC Engine
 
-A standalone Java 25 client for Project Zomboid multiplayer account admission, character admission, chunk streaming, walking, and delegated zombie simulation. It uses the original RakNet libraries in non-Steam mode. Project Zomboid and its native libraries are supplied by the local installation.
+A standalone Java 25 NPC engine for Project Zomboid. The authenticated companion protocol connects to a patched Steam-enabled dedicated server, synchronizes native content, admits a character and maintains a reconstructed world view. The original RakNet implementation supplies the headless world, walking and delegated simulation baseline. Project Zomboid and its native libraries are supplied by the local installation.
 
 ## Build against the installed game
 
@@ -35,7 +35,7 @@ java --enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.mis
   -cp "$BOT_JAR:$PZ_GAME_JAR" cloud.apocalipse.pz.npc.Main
 ```
 
-The default `engine` command authenticates, synchronizes and validates the server mod content, then automatically requests a character. It reports `COMPANION_ACTOR_WAITING` until the server can spawn it, then prints `COMPANION_ACTOR_ADMITTED` with its online ID, visible name and position. The server maintains the stationary native body and publishes it to nearby game clients. Use `connect` for a host-only probe and `validate-content` for content synchronization without actor admission. Both packages must use the same original game archive and companion v4. See the [wire contract](.docs/npc-companion-protocol-v4.md) and [server setup](../apocalipsebr-zomboid-patches/.docs/features/npc-companion.md).
+The default `engine` command authenticates, synchronizes and validates the server mod content, then automatically requests a character. It reports `COMPANION_ACTOR_WAITING` until the server can spawn it, then prints `COMPANION_ACTOR_ADMITTED` with its online ID, visible name and position. The engine reconstructs the native 13x13 chunk view, approaches a reachable door using the existing walking simulation, and sends movement updates for authoritative validation and publication to nearby game clients. Use `connect` for a host-only probe, `validate-content` for content synchronization, and `stream-world` for bounded reconstruction of the local actor view. Both packages must use the same original game archive and companion v10. See the [wire contract](.docs/npc-companion-protocol-v10.md) and [server setup](../apocalipsebr-zomboid-patches/.docs/features/npc-companion.md).
 
 Set `NPC_CACHE_DIR` in companion mode to choose the persistent archive and writable native content cache (default `~/.apocbr-npc-engine`). `NPC_CONTENT_TIMEOUT_SECONDS` bounds snapshot preparation, download and native initialization (default 3600 seconds). Use the matching game runtime directory and native library arguments as for RakNet. The first run downloads the server snapshot. Subsequent runs verify and reuse it by SHA-256 while repeating native initialization in an isolated writable runtime directory. The staged mod files are released when the companion session closes.
 
@@ -48,15 +48,20 @@ NPC_EVENT CONTENT_RESOLVED <mod-count>
 NPC_EVENT MODS_LOADED <mod-count>
 NPC_EVENT CONTENT_VALIDATED <sha256>
 NPC_EVENT COMPANION_ACTOR_ADMITTED <online-id> <name> <x> <y> <z>
+NPC_EVENT WORLD_BASELINE_LOADED actor=<online-id> chunks=169
+NPC_EVENT WORLD_READY chunks=169 floors=<count> walls=<count> doors=<count>
+NPC_EVENT LOCAL_ACTOR_READY <online-id>
+NPC_EVENT WORLD_SYNCED chunks=169 changed=<count>
+NPC_EVENT WORLD_TIME_SYNCED <world-age-hours>
 ```
 
-The final actor event is emitted by `engine` after the server accepts all three native content checksums.
+`engine` starts world streaming after the server accepts all three native content checksums and admits the actor. `NPC_WORLD_TIMEOUT_SECONDS` bounds actor admission, world initialization and completed view sweeps (default 180). A positive `NPC_HOLD_SECONDS` starts after the local actor is ready. A zero hold keeps `engine` synchronized until shutdown; `stream-world` completes after reconstruction.
 
 ### Non-Steam RakNet connection
 
 Set `NPC_HOST`, `NPC_USERNAME`, `NPC_PASSWORD`, and `NPC_CACHE_DIR` for a non-Steam server and an ordinary account. Optional variables are `NPC_PORT` (default 16261), `NPC_LOCAL_PORT` (OS-selected by default), `NPC_SERVER_PASSWORD`, `NPC_MOD_ROOTS` (platform path-list separator), `NPC_TIMEOUT_SECONDS` (25), and `NPC_HOLD_SECONDS` (0). Account and server passwords are read from the child environment.
 
-### Autonomous engine
+### Non-Steam autonomous engine (baseline)
 
 Start the application with no command arguments (or explicitly with `engine`). It logs in using the configured ordinary account, restores the character, streams the 13×13 spawn window and runs the local simulation and autonomous workflow on the same session thread. The initial workflow finds a nearby streamed ordinary door, approaches it, opens it with the native timed-action queue, crosses the opening, and closes it. Results are published only after the server confirms the door state. The connection and delegated zombie simulation continue after the workflow ends.
 
@@ -64,7 +69,7 @@ A zero or unset `NPC_HOLD_SECONDS` keeps the engine running until shutdown, deat
 
 ### Interactive shell
 
-The `shell` command uses the selected transport. In companion mode it reads `NPC_COMPANION_API_KEY` or prompts for it, then offers `connect` for a bounded probe, `validate-content` for native content validation, and `engine` for content validation and actor admission. In RakNet mode it prompts for account credentials and offers the gameplay commands below. Use `help` to list commands and `exit` to quit. Each command runs in its own JVM.
+The `shell` command uses the selected transport. In companion mode it reads `NPC_COMPANION_API_KEY` or prompts for it, then offers `connect` for a bounded probe, `validate-content` for native content validation, `stream-world` for a bounded view reconstruction, and `engine` for content validation, actor admission and ongoing world synchronization. In RakNet mode it prompts for account credentials and offers the gameplay commands below. Use `help` to list commands and `exit` to quit. Each command runs in its own JVM.
 
 ### Local VS Code testing on Windows
 
@@ -72,7 +77,7 @@ The `shell` command uses the selected transport. In companion mode it reads `NPC
 2. To run the existing movement and door workflow, stop the Steam task and run **Start Local PZ Server (NPC gameplay, non-Steam)**. It creates an isolated `npc-local` world and binds native RakNet to `127.0.0.1:26261`. This task also starts the local companion ingress.
 3. After the local gameplay server is ready, run **Start Autonomous NPC Engine (local non-Steam)** or choose the matching Java launch profile. The engine signs in to a generated local account, creates or restores its character, and runs the autonomous workflow. Use **Launch PZ Client (local non-Steam)** to start the ordinary client. Add `127.0.0.1:26261` in its Join menu with a separate username and password. The isolated world spawns both nearby in Muldraugh.
 
-Companion v4 synchronizes the server-selected common and versioned mod trees, runs native content initialization, and admits a temporary, stationary character after validating all three checksums. Local world streaming and movement over the companion connection remain later milestones. The RakNet launch exercises the existing native simulation. The TLS certificate generated for this loopback workflow lives in local development state.
+Companion v10 synchronizes the server-selected common and versioned mod trees, runs native content initialization, admits a character, restores its local native player profile and maintains the actor-centered chunk and object view while exchanging movement. The companion opens, crosses, and closes a reachable single-panel door with server confirmation. Companion gameplay reuses the native client zombie simulation for server-granted zombies. The RakNet launch continues to exercise vanilla delegation. The TLS certificate generated for this loopback workflow lives in local development state.
 
 On Linux, set `PZ_HOME`, `PZ_GAME_JAR`, and `BOT_JAR` to absolute paths. Launch from the game runtime directory with the matching Linux libraries.
 
@@ -96,7 +101,7 @@ On Windows use `;` between classpath entries and point `java.library.path` at th
 | `walk` | Stream the spawn window, restore the admitted native player, and walk to the tile specified by `NPC_WALK_TARGET=x,y`. |
 | `coexist` | Stream the spawn window, restore the admitted player, and run native simulation for zombies delegated to this connection. |
 
-The individual milestone commands log in as the configured account and run their bounded scenarios. `walk` accepts an optional destination in `x,y` form; otherwise it uses `NPC_WALK_TARGET`.
+The RakNet milestone commands log in as the configured ordinary account and run their bounded scenarios. `walk` accepts an optional destination in `x,y` form; otherwise it uses `NPC_WALK_TARGET`.
 
 The content runtime stages the selected local mods in a fresh directory under `NPC_CACHE_DIR`. It runs shared Lua and includes the client and server Lua files in the native checksum. Client UI Lua and server Lua execution stay outside the headless runtime. A character admission result is available as `NPC_EVENT CHARACTER_ADMITTED <online-id>`.
 

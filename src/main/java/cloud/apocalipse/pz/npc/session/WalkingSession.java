@@ -1,7 +1,7 @@
 package cloud.apocalipse.pz.npc.session;
 
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.PathTarget;
-import cloud.apocalipse.pz.npc.transport.RakNetTransport;
+import cloud.apocalipse.pz.npc.transport.MovementTransport;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -21,7 +21,6 @@ import zombie.core.skinnedmodel.population.PopTemplateManager;
 import zombie.iso.IsoCell;
 import zombie.iso.IsoGridSquare;
 import zombie.network.GameClient;
-import zombie.network.PacketTypes.PacketType;
 import zombie.network.packets.character.PlayerPacket;
 
 /** Same-floor walking over native square collision, with one owner for the actor and route. */
@@ -119,11 +118,11 @@ final class WalkingSession implements AutoCloseable {
 
     IsoPlayer actor() { return actor; }
 
-    void publishStationary(RakNetTransport transport) throws IOException {
+    void publishStationary(MovementTransport transport) throws IOException {
         sendPosition(transport, false, 0);
     }
 
-    void tick(RakNetTransport transport) throws IOException {
+    void tick(MovementTransport transport) throws IOException {
         long now = System.nanoTime();
         if (!moving() || now < nextTick) {
             return;
@@ -228,7 +227,19 @@ final class WalkingSession implements AutoCloseable {
         }
     }
 
-    private void sendPosition(RakNetTransport transport, boolean moving, float remaining) throws IOException {
+    void detachForWorldRefresh() {
+        var square = actor.getCurrentSquare();
+        if (square != null) square.getMovingObjects().remove(actor);
+        actor.setCurrent(null);
+        actor.setSquare(null);
+    }
+
+    void reattachAfterWorldRefresh() throws IOException {
+        setPosition(actor.getX(), actor.getY(), actor.getZ());
+        if (actor.getCurrentSquare() == null) throw new IOException("Actor square disappeared from the companion view");
+    }
+
+    private void sendPosition(MovementTransport transport, boolean moving, float remaining) throws IOException {
         actor.setMoving(moving);
         var prediction = update.prediction;
         prediction.x = actor.getX();
@@ -242,30 +253,42 @@ final class WalkingSession implements AutoCloseable {
         var flags = NetworkPlayerVariables.getBooleanVariables(actor);
         flags.set(NetworkPlayerVariables.Flags.hasDeferredMovement, moving);
         update.booleanVariables = flags.asShort();
-        transport.send(PacketType.PlayerUpdateReliable, update::write);
+        transport.sendMovement(update);
     }
 
-    boolean receiveCorrection(RakNetTransport transport, ByteBufferReader packet) throws IOException {
+    boolean receiveCorrection(MovementTransport transport, ByteBufferReader packet) throws IOException {
         if (packet.getShort() != actor.getOnlineID()) {
             return false;
         }
-        float x = packet.getFloat();
-        float y = packet.getFloat();
-        float z = packet.getFloat();
+        reconcilePosition(packet.getFloat(), packet.getFloat(), packet.getFloat());
+        publishStationary(transport);
+        reportCorrection();
+        return true;
+    }
+
+    void reconcilePosition(float x, float y, float z) throws IOException {
         if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
             throw new IOException("Server sent a non-finite movement correction");
         }
         setPosition(x, y, z);
-        finish(transport, target == null ? "PLAYER_CORRECTED" : "WALK_CORRECTED");
-        return true;
+        finishRoute(target == null ? "PLAYER_CORRECTED" : "WALK_CORRECTED");
+        actor.setMoving(false);
     }
 
-    private void finish(RakNetTransport transport, String outcome) throws IOException {
+    void reportCorrection() {
+        LoginSession.event(outcome, coordinates());
+    }
+
+    private void finish(MovementTransport transport, String outcome) throws IOException {
+        finishRoute(outcome);
+        publishStationary(transport);
+        LoginSession.event(outcome, coordinates());
+    }
+
+    private void finishRoute(String outcome) {
         route.clear();
         finished = true;
         this.outcome = outcome;
-        sendPosition(transport, false, 0);
-        LoginSession.event(outcome, coordinates());
     }
 
     private String coordinates() {

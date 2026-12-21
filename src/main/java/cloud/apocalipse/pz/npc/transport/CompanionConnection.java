@@ -1,21 +1,26 @@
 package cloud.apocalipse.pz.npc.transport;
 
 import cloud.apocalipse.pz.companion.Wire;
+import cloud.apocalipse.pz.companion.ModWire;
+import cloud.apocalipse.pz.companion.ZombieWire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.Companion;
 import cloud.apocalipse.pz.npc.compatibility.GameBuild;
 import cloud.apocalipse.pz.npc.content.CompanionContent;
 import cloud.apocalipse.pz.npc.session.LoginSession;
+import cloud.apocalipse.pz.npc.session.CompanionWorldSession;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeoutException;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
@@ -36,6 +41,10 @@ public final class CompanionConnection {
     private volatile boolean authorized;
     private long nextRequest = 2;
     private CompanionContent sessionContent;
+    private CompanionWorldSession world;
+    private ScheduledFuture<?> cycleTick;
+    private final ScheduledExecutorService nativeOwner = Executors.newSingleThreadScheduledExecutor(
+            Thread.ofPlatform().daemon().name("npc-native-owner").factory());
 
     public CompanionConnection(Companion config, GameBuild build, AtomicBoolean stopping) {
         this.config = config;
@@ -43,7 +52,7 @@ public final class CompanionConnection {
         this.stopping = stopping;
     }
 
-    public void run(boolean persistent, boolean synchronize) throws IOException, InterruptedException {
+    public void run(boolean persistent, boolean synchronize, boolean gameplay, boolean indefinite) throws IOException, InterruptedException {
         var tls = (SSLSocketFactory) SSLSocketFactory.getDefault();
         try (var raw = new Socket();
              var timer = Executors.newSingleThreadScheduledExecutor(
@@ -70,16 +79,28 @@ public final class CompanionConnection {
                 } catch (CertificateException invalid) {
                     throw new IOException("Companion server certificate is outside its validity period", invalid);
                 }
-                negotiate(socket, persistent, synchronize);
+                negotiate(socket, persistent, synchronize, gameplay, indefinite);
             } finally {
                 timer.shutdownNow();
             }
         } finally {
-            if (sessionContent != null) sessionContent.close();
+            try {
+                if (cycleTick != null) cycleTick.cancel(false);
+                if (world != null) {
+                    try {
+                        nativeOwner.submit(world::close).get(10, TimeUnit.SECONDS);
+                    } catch (ExecutionException | TimeoutException failure) {
+                        System.err.println("Companion native world cleanup failed: " + failure.getMessage());
+                    }
+                }
+            } finally {
+                nativeOwner.shutdownNow();
+                if (sessionContent != null) sessionContent.close();
+            }
         }
     }
 
-    private void negotiate(SSLSocket socket, boolean persistent, boolean synchronize) throws IOException, InterruptedException {
+    private void negotiate(SSLSocket socket, boolean persistent, boolean synchronize, boolean gameplay, boolean indefinite) throws IOException, InterruptedException {
         var input = new DataInputStream(socket.getInputStream());
         var output = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 512));
         var hello = new ByteArrayOutputStream();
@@ -110,7 +131,7 @@ public final class CompanionConnection {
             throw new IOException("The dedicated server has disabled companion actor admission");
         }
         if (synchronize) synchronizeContent(input, output, generation);
-        maintain(input, output, generation, persistent);
+        maintain(input, output, generation, persistent, gameplay, indefinite);
     }
 
     private void synchronizeContent(DataInputStream input, DataOutputStream output, long generation)
@@ -146,7 +167,7 @@ public final class CompanionConnection {
                         request.writeLong(offset);
                         var block = contentExchange(input, output, generation, CONTENT_FETCH, CONTENT_BYTES, payload.toByteArray());
                         byte[] bytes = block.readAllBytes();
-                        if (bytes.length != Math.min(Wire.MAX_PAYLOAD, offer.size() - offset)) {
+                        if (bytes.length != Math.min(Wire.CONTENT_BLOCK_SIZE, offer.size() - offset)) {
                             throw new IOException("Invalid companion content block length");
                         }
                         file.write(bytes);
@@ -180,8 +201,7 @@ public final class CompanionConnection {
     private <T> T awaitContent(Callable<T> work, DataInputStream input, DataOutputStream output, long generation,
             long contentDeadline) throws IOException, InterruptedException {
         // Keep the TLS session alive while hashing archives or initializing the native runtime.
-        var future = new FutureTask<>(work);
-        Thread.ofPlatform().daemon().name("npc-content-owner").start(future);
+        var future = nativeOwner.submit(work);
         try {
             while (true) {
                 checkContentDeadline(contentDeadline);
@@ -213,20 +233,27 @@ public final class CompanionConnection {
         long request = nextRequest++;
         Wire.send(output, command, generation, request, payload);
         var frame = Wire.readHeader(input);
-        if (!frame.matches(response, generation, request)) throw new IOException("Invalid companion response to " + command);
+        if (!frame.matches(response, generation, request)
+                || response == ZOMBIE_RESULT && frame.size() > ZombieWire.RESULT_BYTES
+                || response == MOD_RESULT && frame.size() > ModWire.MAX_RESULT_BYTES) {
+            throw new IOException("Invalid companion response to " + command);
+        }
         var result = Wire.payload(input, frame);
         arm(Wire.IDLE_MS);
         return result;
     }
 
-    private void maintain(DataInputStream input, DataOutputStream output, long generation, boolean persistent)
+    private void maintain(DataInputStream input, DataOutputStream output, long generation, boolean persistent, boolean gameplay, boolean indefinite)
             throws IOException, InterruptedException {
-        long finish = System.nanoTime() + config.hold().toNanos();
-        boolean indefinite = persistent && config.hold().isZero();
+        long nextZombieExchange = System.nanoTime();
+        long finish = persistent ? Long.MAX_VALUE : System.nanoTime() + config.hold().toNanos();
+        long worldDeadline = System.nanoTime() + config.worldTimeout().toNanos();
+        boolean worldReady = false;
         long heartbeat = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Wire.HEARTBEAT_MS);
         long nextActorPoll = System.nanoTime();
         Wire.ActorState actor = null;
         while (!stopping.get() && (indefinite || System.nanoTime() - finish < 0)) {
+            checkCycleTick();
             if (persistent && System.nanoTime() - nextActorPoll >= 0) {
                 arm(Wire.HEARTBEAT_MS);
                 var state = acquire(input, output, generation, nextRequest++);
@@ -238,12 +265,17 @@ public final class CompanionConnection {
                     throw new IOException("The companion actor does not belong to the configured API key");
                 }
                 if (!state.equals(actor)) {
+                    if (world != null) throw new IOException("Companion actor lease changed during world streaming");
                     if (state.baseline() == null) {
                         LoginSession.event("COMPANION_ACTOR_WAITING");
                     } else {
                         var body = state.baseline();
                         LoginSession.event("COMPANION_ACTOR_ADMITTED", Short.toString(body.onlineId()), body.name(),
                                 Float.toString(body.x()), Float.toString(body.y()), Float.toString(body.z()));
+                        var bytes = new ByteArrayOutputStream();
+                        new DataOutputStream(bytes).writeShort(body.onlineId());
+                        var baseline = contentExchange(input, output, generation, WORLD_BOOTSTRAP, WORLD_BASELINE, bytes.toByteArray());
+                        world = awaitContent(() -> new CompanionWorldSession(body, baseline), input, output, generation, worldDeadline);
                     }
                     actor = state;
                 }
@@ -257,11 +289,91 @@ public final class CompanionConnection {
                 heartbeat = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Wire.HEARTBEAT_MS);
                 LoginSession.event("COMPANION_HEARTBEAT");
             }
-            Thread.sleep(100);
+            if (world != null) {
+                var bytes = new ByteArrayOutputStream();
+                var movement = world.pendingMovement();
+                if (movement != null) {
+                    movement.write(new DataOutputStream(bytes));
+                    var result = Wire.MovementResult.read(contentExchange(input, output, generation, ACTOR_MOVEMENT,
+                            ACTOR_MOVEMENT_RESULT, bytes.toByteArray()));
+                    awaitContent(() -> { world.confirmMovement(result); return null; }, input, output, generation,
+                            world.sweepStarted() + config.worldTimeout().toNanos());
+                    bytes.reset();
+                }
+                var door = world.pendingDoor();
+                if (door != null) {
+                    door.write(new DataOutputStream(bytes));
+                    var result = contentExchange(input, output, generation, ACTOR_DOOR, ACTOR_DOOR_RESULT, bytes.toByteArray());
+                    byte[] state = result.readNBytes(Wire.DOOR_STATE_BYTES + 1);
+                    awaitContent(() -> { world.confirmDoor(state); return null; }, input, output, generation,
+                            world.sweepStarted() + config.worldTimeout().toNanos());
+                    bytes.reset();
+                }
+                var mod = world.pendingMod();
+                if (mod != null) {
+                    mod.write(new DataOutputStream(bytes));
+                    var result = ModWire.Result.read(contentExchange(input, output, generation, MOD_COMMAND, MOD_RESULT, bytes.toByteArray()));
+                    awaitContent(() -> { world.confirmMod(mod, result); return null; }, input, output, generation,
+                            world.sweepStarted() + config.worldTimeout().toNanos());
+                    bytes.reset();
+                }
+                if (gameplay && cycleTick != null && System.nanoTime() - nextZombieExchange >= 0) {
+                    long sentAt = System.nanoTime();
+                    long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
+                    var report = awaitContent(world::zombieReport, input, output, generation, ownerDeadline);
+                    report.write(new DataOutputStream(bytes));
+                    var response = contentExchange(input, output, generation, ZOMBIE_EXCHANGE, ZOMBIE_RESULT, bytes.toByteArray());
+                    var result = ZombieWire.Result.read(response);
+                    awaitContent(() -> { world.applyZombies(result, sentAt); return null; }, input, output, generation, ownerDeadline);
+                    nextZombieExchange = sentAt + TimeUnit.MILLISECONDS.toNanos(200);
+                    bytes.reset();
+                }
+                world.query().write(new DataOutputStream(bytes));
+                var response = contentExchange(input, output, generation, WORLD_CHUNK, WORLD_CHUNK_STATE, bytes.toByteArray());
+                boolean completedSweep = awaitContent(() -> world.apply(response), input, output, generation,
+                        world.sweepStarted() + config.worldTimeout().toNanos());
+                if (completedSweep) {
+                    bytes.reset();
+                    new DataOutputStream(bytes).writeShort(actor.baseline().onlineId());
+                    var clock = contentExchange(input, output, generation, WORLD_TIME, WORLD_TIME_STATE, bytes.toByteArray());
+                    awaitContent(() -> { world.applyClock(clock); return null; }, input, output, generation,
+                            world.sweepStarted() + config.worldTimeout().toNanos());
+                }
+                if (world.ready() && !worldReady) {
+                    worldReady = true;
+                    awaitContent(() -> { world.startCycles(gameplay); return null; }, input, output, generation,
+                            world.sweepStarted() + config.worldTimeout().toNanos());
+                    cycleTick = nativeOwner.scheduleWithFixedDelay(() -> {
+                        try {
+                            world.tickCycles();
+                        } catch (IOException error) {
+                            throw new UncheckedIOException(error);
+                        }
+                    }, 0, 50, TimeUnit.MILLISECONDS);
+                    finish = System.nanoTime() + config.hold().toNanos();
+                }
+                if (System.nanoTime() - world.sweepStarted() > config.worldTimeout().toNanos()) {
+                    throw new IOException("Companion world synchronization deadline exceeded");
+                }
+            } else {
+                if (persistent && System.nanoTime() - worldDeadline >= 0) throw new IOException("Companion actor admission deadline exceeded");
+                Thread.sleep(100);
+            }
         }
+        checkCycleTick();
+        if (cycleTick != null) cycleTick.cancel(false);
         arm(2_000);
         exchange(input, output, generation, nextRequest++, CLOSE, CLOSED);
         LoginSession.event("COMPANION_CLOSED");
+    }
+
+    private void checkCycleTick() throws IOException, InterruptedException {
+        if (cycleTick == null || !cycleTick.isDone()) return;
+        try {
+            cycleTick.get();
+        } catch (ExecutionException failure) {
+            throw new IOException("Native companion cycle failed", failure.getCause());
+        }
     }
 
     private static Wire.ActorState acquire(DataInputStream input, DataOutputStream output, long generation,

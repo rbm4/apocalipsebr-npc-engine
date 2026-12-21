@@ -678,6 +678,12 @@ class VanillaServerIT {
                     .map(value -> value.substring(value.indexOf(marker))).reduce((first, second) -> second).orElseThrow();
         }
 
+        void abort() throws InterruptedException {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(Duration.ofSeconds(10)), () -> "Child process did not stop: " + log);
+            output.join(Duration.ofSeconds(5));
+        }
+
         @Override public void close() throws InterruptedException {
             if (alive()) {
                 process.destroy();

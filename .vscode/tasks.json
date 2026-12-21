@@ -18,6 +18,19 @@
             "problemMatcher": []
         },
         {
+            "label": "Check local NPC companion",
+            "type": "process",
+            "command": "C:/Program Files/Java/jdk-25/bin/java.exe",
+            "args": ["${workspaceFolder}/.vscode/LocalNpc.java", "check"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Prepare local companion engine",
+            "dependsOrder": "sequence",
+            "dependsOn": ["Check local NPC companion", "Build local NPC engine"],
+            "problemMatcher": []
+        },
+        {
             "label": "Build local NPC server agent",
             "type": "shell",
             "command": "mvn",

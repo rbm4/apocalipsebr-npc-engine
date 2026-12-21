@@ -1,18 +1,22 @@
 package cloud.apocalipse.pz.npc.session;
 
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.PathTarget;
-import cloud.apocalipse.pz.npc.transport.RakNetTransport;
+import cloud.apocalipse.pz.companion.Wire;
+import cloud.apocalipse.pz.npc.transport.MovementTransport;
 import cloud.apocalipse.pz.npc.world.WorldStream;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.function.Consumer;
+import se.krka.kahlua.vm.JavaFunction;
 import se.krka.kahlua.vm.KahluaTable;
 import zombie.Lua.LuaManager;
 import zombie.core.properties.IsoPropertyType;
 import zombie.core.ActionManager;
 import zombie.ZomboidFileSystem;
 import zombie.characters.CharacterTimedActions.BaseAction;
+import zombie.characters.CharacterTimedActions.LuaTimedActionNew;
 import zombie.iso.IsoGridSquare;
 import zombie.iso.objects.IsoDoor;
 
@@ -23,6 +27,7 @@ final class GameplaySession implements AutoCloseable {
     private static final int SEARCH_RADIUS = 12;
     private final WorldStream world;
     private final WalkingSession walking;
+    private final Consumer<Wire.DoorRequest> companionDoor;
     private State state = State.SEARCHING;
     private long deadline = System.nanoTime() + TIMEOUT;
     private long nextTick;
@@ -31,15 +36,22 @@ final class GameplaySession implements AutoCloseable {
     private long command;
     private IsoDoor door;
     private int doorIndex;
-    private IsoGridSquare near;
-    private IsoGridSquare far;
+    private int doorX, doorY, doorZ, doorOpenSprite;
+    private PathTarget near;
+    private PathTarget far;
     private BaseAction nativeAction;
+    private KahluaTable nativeDoorAction;
     private boolean desiredOpen;
     private long revision;
 
     GameplaySession(WorldStream world, WalkingSession walking) throws IOException {
+        this(world, walking, null);
+    }
+
+    GameplaySession(WorldStream world, WalkingSession walking, Consumer<Wire.DoorRequest> companionDoor) throws IOException {
         this.world = world;
         this.walking = walking;
+        this.companionDoor = companionDoor;
         LuaManager.RunLua(ZomboidFileSystem.instance.getString("media/lua/client/TimedActions/ISTimedActionQueue.lua"));
         if (LuaManager.getFunctionObject("ISTimedActionQueue.add") == null
                 || LuaManager.getFunctionObject("ISOpenCloseDoor.new") == null) {
@@ -48,7 +60,7 @@ final class GameplaySession implements AutoCloseable {
         LoginSession.event("ENGINE_READY");
     }
 
-    void tick(RakNetTransport transport) throws IOException {
+    void tick(MovementTransport transport) throws IOException {
         long now = System.nanoTime();
         if (now < nextTick || state == State.IDLE) return;
         nextTick = now + TICK;
@@ -95,6 +107,7 @@ final class GameplaySession implements AutoCloseable {
                     if (object instanceof IsoDoor candidate && !candidate.isOpen() && !candidate.isBarricaded()
                             && !candidate.getSprite().getProperties().has(IsoPropertyType.GARAGE_DOOR)
                             && !candidate.getSprite().getProperties().has(IsoPropertyType.DOUBLE_DOOR)
+                            && (companionDoor == null || candidate.getObjectIndex() <= 255 && candidate.getOpenSprite() != null)
                             && world.hasObjectBaseline(candidate)) {
                         doors.add(candidate);
                     }
@@ -108,19 +121,23 @@ final class GameplaySession implements AutoCloseable {
                     a.y - (candidate.isNorth() ? 1 : 0), z);
             if (b == null || !b.TreatAsSolidFloor() || b.isSolid() || b.isSolidTrans()) continue;
             if (walking.canReach(target(a))) {
-                near = a;
-                far = b;
+                near = target(a);
+                far = target(b);
             } else if (walking.canReach(target(b))) {
-                near = b;
-                far = a;
+                near = target(b);
+                far = target(a);
             } else continue;
             door = candidate;
             doorIndex = candidate.getObjectIndex();
+            doorX = a.x;
+            doorY = a.y;
+            doorZ = a.z;
+            if (companionDoor != null) doorOpenSprite = candidate.getOpenSprite().getID();
             var last = world.doorUpdate(door);
             revision = last == null ? 0 : last.revision();
             command = ++nextCommand;
             LoginSession.event("ACTION_QUEUED", command + " open " + identity());
-            walking.start(target(near));
+            walking.start(near);
             transition(State.APPROACHING);
             return;
         }
@@ -132,13 +149,13 @@ final class GameplaySession implements AutoCloseable {
             return;
         }
         var square = walking.actor().getCurrentSquare();
-        if (square != near && square != far) {
+        if (square == null || square.z != doorZ || !target(square).equals(near) && !target(square).equals(far)) {
             interrupt("not-adjacent");
             return;
         }
         desiredOpen = open;
         var last = world.doorUpdate(door);
-        if ((last == null ? 0 : last.revision()) != revision) {
+        if (companionDoor == null && (last == null ? 0 : last.revision()) != revision) {
             interrupt("door-changed-while-queued");
             return;
         }
@@ -147,6 +164,18 @@ final class GameplaySession implements AutoCloseable {
                 LuaManager.getFunctionObject("ISOpenCloseDoor.new"), actionClass, walking.actor(), door);
         if (!result.isSuccess() || !(result.getFirst() instanceof KahluaTable action)) {
             throw new IOException("Could not construct the native ISOpenCloseDoor action");
+        }
+        if (companionDoor != null) {
+            var create = action.rawget("create");
+            action.rawset("create", (JavaFunction) (frame, count) -> {
+                var created = LuaManager.caller.protectedCall(LuaManager.thread, create, action);
+                if (!created.isSuccess() || !(action.rawget("action") instanceof LuaTimedActionNew nativeDoor)) {
+                    throw new IllegalStateException("Could not create the companion door timed action");
+                }
+                nativeDoor.setCustomRemoteTimedActionSync(true);
+                return 0;
+            });
+            nativeDoorAction = action;
         }
         transition(State.RUNNING);
         var queued = LuaManager.caller.protectedCall(LuaManager.thread,
@@ -164,6 +193,10 @@ final class GameplaySession implements AutoCloseable {
             return;
         }
         if (nativeAction != null) {
+            if (companionDoor != null && door.isOpen() == desiredOpen) {
+                interrupt("door-state-changed");
+                return;
+            }
             if (!nativeAction.valid()) {
                 interrupt("native-action-invalid");
                 return;
@@ -178,8 +211,14 @@ final class GameplaySession implements AutoCloseable {
                 nativeAction.perform();
                 walking.actor().getCharacterActions().remove(nativeAction);
                 nativeAction = null;
+                nativeDoorAction = null;
                 transition(State.AWAITING_CONFIRMATION);
                 LoginSession.event("ACTION_AWAITING_CONFIRMATION", Long.toString(command));
+                if (companionDoor != null) {
+                    companionDoor.accept(new Wire.DoorRequest(walking.actor().getOnlineID(), doorX, doorY, doorZ,
+                            doorIndex, door.getSprite().getID(), desiredOpen));
+                    return;
+                }
             }
         }
         var update = world.doorUpdate(door);
@@ -194,7 +233,7 @@ final class GameplaySession implements AutoCloseable {
         }
         LoginSession.event("ACTION_SUCCEEDED", command + " " + (desiredOpen ? "open " : "close ") + identity());
         if (desiredOpen) {
-            if (!walking.canStepTo(target(far))) {
+            if (!walking.canStepTo(far)) {
                 state = State.IDLE;
                 LoginSession.event("ENGINE_WORKFLOW_FAILED", "opened-door-crossing-blocked");
                 return;
@@ -202,11 +241,11 @@ final class GameplaySession implements AutoCloseable {
             revision = update.revision();
             command = ++nextCommand;
             LoginSession.event("ACTION_QUEUED", command + " close " + identity());
-            walking.start(target(far));
+            walking.start(far);
             transition(State.CROSSING);
         } else {
             state = State.IDLE;
-            if (walking.canStepTo(target(near))) {
+            if (walking.canStepTo(near)) {
                 LoginSession.event("ENGINE_WORKFLOW_FAILED", "closed-door-collision-not-restored");
                 return;
             }
@@ -215,12 +254,28 @@ final class GameplaySession implements AutoCloseable {
     }
 
     private boolean validDoor() {
+        if (companionDoor != null) {
+            var square = world.cell().getGridSquare(doorX, doorY, doorZ);
+            if (square == null || doorIndex >= square.getObjects().size()
+                    || !(square.getObjects().get(doorIndex) instanceof IsoDoor current)
+                    || current.getOpenSprite() == null || current.getOpenSprite().getID() != doorOpenSprite
+                    || !world.hasObjectBaseline(current)) return false;
+            door = current;
+            if (nativeDoorAction != null) nativeDoorAction.rawset("item", door);
+            return true;
+        }
         return door != null && door.getSquare() != null && door.getObjectIndex() == doorIndex
                 && world.cell().getGridSquare(door.getSquare().x, door.getSquare().y, door.getSquare().z) == door.getSquare();
     }
 
     private String identity() {
-        return door.getSquare().x + " " + door.getSquare().y + " " + door.getSquare().z + " " + doorIndex;
+        return doorX + " " + doorY + " " + doorZ + " " + doorIndex;
+    }
+
+    void confirmCompanionDoor(boolean accepted) throws IOException {
+        if (state != State.AWAITING_CONFIRMATION) throw new IOException("Unexpected door confirmation");
+        if (accepted) advanceDoorAction();
+        else interrupt("server-did-not-change-door");
     }
 
     private static PathTarget target(IsoGridSquare square) { return new PathTarget(square.x, square.y); }
@@ -237,6 +292,7 @@ final class GameplaySession implements AutoCloseable {
         if (nativeAction != null) {
             walking.actor().StopAllActionQueue();
             nativeAction = null;
+            nativeDoorAction = null;
         }
         walking.cancel();
         if (command == 0) LoginSession.event("ENGINE_IDLE", reason);

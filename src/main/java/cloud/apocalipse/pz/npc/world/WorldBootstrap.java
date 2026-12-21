@@ -38,9 +38,12 @@ public final class WorldBootstrap {
     private WorldBootstrap() { }
 
     public static void readServerWorld(Details details) throws IOException {
-        var input = details.worldData();
-        GameClient.gameMap = details.map();
-        Core.gameMap(details.map());
+        readServerWorld(details.map(), details.worldData());
+    }
+
+    public static void readServerWorld(String map, zombie.core.network.ByteBufferReader input) throws IOException {
+        GameClient.gameMap = map;
+        Core.gameMap(map);
         Core.gameSaveWorld("npc-stream");
         LuaManager.GlobalObject.createWorld(Core.gameSaveWorld());
         Core.getInstance().setNoSave(true);

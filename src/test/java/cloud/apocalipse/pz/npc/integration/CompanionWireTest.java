@@ -18,7 +18,7 @@ class CompanionWireTest {
     private static final Wire.ApiKey EXAMPLE_KEY = new Wire.ApiKey("example", "A".repeat(43));
 
     static byte[] goldenHello() throws IOException {
-        try (var input = CompanionWireTest.class.getResourceAsStream("/companion/hello-v4.hex")) {
+        try (var input = CompanionWireTest.class.getResourceAsStream("/companion/hello-v10.hex")) {
             assertNotNull(input);
             return HexFormat.of().parseHex(new String(input.readAllBytes(), StandardCharsets.US_ASCII)
                     .replaceAll("\\s", ""));
@@ -49,6 +49,23 @@ class CompanionWireTest {
         var input = stream(java.util.Arrays.copyOf(goldenHello(), 40));
         var frame = Wire.readHeader(input);
         assertThrows(IOException.class, () -> Wire.payload(input, frame));
+    }
+
+    @Test void chunkQueryAndDigestBindTheNativeChunkAndObjectState() throws Exception {
+        byte[] chunk = {1, 2, 3};
+        byte[] objects = {4, 5};
+        String digest = Wire.chunkDigest(chunk, objects);
+        assertNotEquals(digest, Wire.chunkDigest(new byte[]{1, 2, 4}, objects));
+        assertNotEquals(digest, Wire.chunkDigest(chunk, new byte[]{4, 6}));
+        assertNotEquals(digest, Wire.chunkDigest(new byte[]{1, 2}, new byte[]{3, 4, 5}));
+        var query = new Wire.ChunkQuery((short) 768, 1427, 859, digest);
+        var bytes = new ByteArrayOutputStream();
+        query.write(new DataOutputStream(bytes));
+        assertEquals(query, Wire.ChunkQuery.read(stream(bytes.toByteArray())));
+        bytes.reset();
+        new Wire.ChunkQuery((short) 768, 1427, 859, "invalid").write(new DataOutputStream(bytes));
+        assertThrows(IOException.class, () -> Wire.ChunkQuery.read(stream(bytes.toByteArray())));
+        assertThrows(IOException.class, () -> Wire.readBytes(stream(new byte[]{0, 0, 0, 2, 1}), Wire.MAX_CHUNK_BYTES));
     }
 
     private static DataInputStream stream(byte[] bytes) {

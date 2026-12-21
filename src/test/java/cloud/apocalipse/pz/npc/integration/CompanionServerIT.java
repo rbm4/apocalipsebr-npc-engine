@@ -56,6 +56,229 @@ class CompanionServerIT {
     private int bridgePort;
     private int backendPort;
     private int gamePort;
+    private boolean cycleFixture;
+    private String fixturePostgres;
+    private final String fixtureUsername = "fixturebot" + UUID.randomUUID().toString().substring(0, 8);
+
+    @Test
+    void verifiesModCyclesAndRestoresPlayerAccount() throws Exception {
+        fixturePostgres = System.getenv("NPC_IT_ISOLATED_POSTGRES_URL");
+        if (fixturePostgres != null && !fixturePostgres.matches(
+                "jdbc:postgresql://127\\.0\\.0\\.1:[0-9]+/companion_fixture(?:\\?.*)?")) {
+            throw new IllegalArgumentException("Use an isolated loopback companion_fixture database");
+        }
+        cycleFixture = true;
+        prepare();
+        org.junit.jupiter.api.Assumptions.assumeFalse(steam, "Run isolated mod cycles without a Steam client");
+        String username = fixturePostgres == null ? "NPC-fixture-one" : fixtureUsername;
+        try (var server = server("cycle-server", firstKey, secondKey, true, "11417,6877,0");
+             var ingress = awaitIngress(server)) {
+            if (fixturePostgres != null) {
+                server.command("adduser " + fixtureUsername + " " + password);
+                server.await("User " + fixtureUsername + " created", SESSION);
+            }
+            try (var host = bot("mod-client", firstKey, "stream-world", 120)) {
+                String admission = host.awaitEventLine(ACTOR_ADMITTED, SESSION);
+                assertTrue(admission.contains(" " + username + " "));
+                host.await("NPC_FIXTURE_CLIENT_REJECTED", SESSION);
+                host.await("NPC_FIXTURE_CLIENT_COMMITTED 0.375 true", SESSION);
+                host.await("NPC_FIXTURE_CLIENT_SERVER_TICK", SESSION);
+                assertFalse(host.has("NPC_EVENT WALK_STARTED"));
+                if (fixturePostgres != null) {
+                    try (var ordinary = ordinaryBot("reserved-account", "connect", 0, fixtureUsername)) {
+                        assertEquals(1, ordinary.exit(SESSION));
+                        assertFalse(ordinary.has("NPC_EVENT ACCOUNT_ADMITTED"));
+                    }
+                    host.abort();
+                    assertFalse(host.has("NPC_EVENT COMPANION_CLOSED"));
+                }
+            }
+            server.await("NPC_COMPANION_ACTOR_RELEASED keyId=fixture-one", SESSION);
+            if (fixturePostgres != null) {
+                try (var unbound = bot("unbound-account", secondKey, "stream-world", 5)) {
+                    assertEquals(1, unbound.exit(SESSION));
+                    assertFalse(unbound.has(ACTOR_ADMITTED));
+                }
+            }
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+        if (fixturePostgres == null) return;
+        try (var server = server("restored-server", firstKey, secondKey, true, "11417,6877,0");
+             var ingress = awaitIngress(server);
+             var host = bot("restored-client", firstKey, "stream-world", 120)) {
+            host.await("NPC_FIXTURE_CLIENT_BODY " + fixtureUsername + " 0.375 true", SESSION);
+            host.await("NPC_FIXTURE_CLIENT_RESTORED 0.375 true", SESSION);
+            assertFalse(host.has("NPC_EVENT WALK_STARTED"));
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    @Test
+    void reconstructsAndSynchronizesNativeWorldOnSteam() throws Exception {
+        prepare();
+        org.junit.jupiter.api.Assumptions.assumeTrue(steam, "M3 is validated through the Steam companion pathway");
+        try (var server = server("server", firstKey, secondKey);
+             var ingress = awaitIngress(server);
+             var host = bot("world", firstKey, "stream-world", 65)) {
+            host.await(ACTOR_ADMITTED, SESSION);
+            host.await("NPC_EVENT WORLD_READY chunks=169", Duration.ofSeconds(180));
+            host.await("NPC_EVENT LOCAL_ACTOR_READY ", SESSION);
+            String door = host.awaitEventLine("NPC_EVENT WORLD_DOOR ", SESSION);
+            String[] fields = door.substring("NPC_EVENT WORLD_DOOR ".length()).split(" ");
+            String location = String.join(" ", fields[0], fields[1], fields[2], fields[3]);
+            boolean expected = !Boolean.parseBoolean(fields[4]);
+            Files.writeString(serverMods.resolve("fixture/42/phase3-door.txt"), location + "\n");
+            server.command("reloadlua NpcCompanionDoor.lua");
+            server.await("NPC_FIXTURE_DOOR_TOGGLED " + location + " " + expected, SESSION);
+            host.await("NPC_EVENT DOOR_SYNCED " + location + " " + expected, SESSION);
+            server.command("reloadlua NpcCompanionDoor.lua");
+            server.await("NPC_FIXTURE_DOOR_TOGGLED " + location + " " + !expected, SESSION);
+            host.await("NPC_EVENT DOOR_SYNCED " + location + " " + !expected, SESSION);
+            host.awaitCount("NPC_EVENT WORLD_SYNCED ", 2, SESSION);
+            host.await("NPC_EVENT WORLD_TIME_SYNCED ", SESSION);
+            assertEquals(0, host.exit(Duration.ofSeconds(120)));
+            assertTrue(host.has("NPC_EVENT WORLD_RELEASED"));
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    @Test
+    void movesAuthoritativeActorInStreamedWorld() throws Exception {
+        prepare();
+        try (var server = server("server", firstKey, secondKey, true, "11416,6876,0");
+             var ingress = awaitIngress(server)) {
+            if (!steam) {
+                server.command("adduser fixtureobserver " + password);
+                server.await("User fixtureobserver created", SESSION);
+            }
+            try (var observer = steam ? null : ordinaryBot("movement-observer", "join", 240)) {
+                if (observer != null) {
+                    observer.awaitAdmission(SESSION);
+                }
+                try (var host = bot("movement", firstKey, "engine", 35)) {
+                    String admitted = host.awaitEventLine(ACTOR_ADMITTED, SESSION);
+                    String[] body = admitted.substring(ACTOR_ADMITTED.length()).split(" ");
+                    host.await("NPC_EVENT WORLD_READY chunks=169", Duration.ofSeconds(180));
+                    host.await("NPC_EVENT ENGINE_READY", SESSION);
+                    host.await("NPC_EVENT WALK_ROUTE ", SESSION);
+                    String prefix = "NPC_EVENT COMPANION_MOVEMENT_ACCEPTED " + body[0] + " ";
+                    String[] update = host.awaitEventLine(prefix, SESSION).substring(prefix.length()).split(" ");
+                    assertTrue(Float.parseFloat(update[3]) > 0, "Expected a moving native prediction");
+                    assertTrue(Float.parseFloat(update[0]) != Float.parseFloat(body[2])
+                            || Float.parseFloat(update[1]) != Float.parseFloat(body[3]), "Expected position to change from spawn");
+                    String arrival = host.awaitEventLine("NPC_EVENT WALK_ARRIVED ", SESSION)
+                            .substring("NPC_EVENT WALK_ARRIVED ".length());
+                    host.await(prefix + arrival + " 0.0", SESSION);
+                    host.await("NPC_EVENT ENGINE_MOVEMENT_COMPLETE", SESSION);
+                    if (observer != null) {
+                        observer.await("NPC_EVENT PLAYER_UPDATE_OBSERVED " + body[0] + " " + arrival, SESSION);
+                    }
+                    String opened = "NPC_EVENT ACTION_SUCCEEDED 1 open ";
+                    String door = host.awaitEventLine(opened, SESSION).substring(opened.length());
+                    server.await("NPC_COMPANION_DOOR_APPLIED actor=" + body[0] + " door=" + door + " open=true", SESSION);
+                    host.await("NPC_EVENT DOOR_SYNCED " + door + " true", SESSION);
+                    host.awaitCount("NPC_EVENT WALK_ARRIVED ", 2, SESSION);
+                    host.await("NPC_EVENT ACTION_SUCCEEDED 2 close " + door + "\n", SESSION);
+                    server.await("NPC_COMPANION_DOOR_APPLIED actor=" + body[0] + " door=" + door + " open=false", SESSION);
+                    host.await("NPC_EVENT DOOR_SYNCED " + door + " false", SESSION);
+                    host.await("NPC_EVENT ENGINE_DOOR_SEQUENCE_COMPLETE " + door + "\n", SESSION);
+                    assertEquals(0, host.exit(SESSION));
+                    var events = Files.readAllLines(run.resolve("movement.log"));
+                    int opening = events.indexOf(opened + door);
+                    int closing = events.indexOf("NPC_EVENT ACTION_SUCCEEDED 2 close " + door);
+                    assertTrue(events.subList(opening + 1, closing).stream()
+                            .anyMatch(event -> event.startsWith("NPC_EVENT WALK_ARRIVED ")
+                                    && !event.equals("NPC_EVENT WALK_ARRIVED " + arrival)));
+                    assertTrue(host.has("NPC_EVENT WORLD_RELEASED"));
+                    if (observer != null) observer.await("NPC_EVENT CHARACTER_DEPARTED " + body[0] + "\n", SESSION);
+                }
+            }
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    @Test
+    void streamsNewWindowAfterAcceptedChunkCrossing() throws Exception {
+        prepare();
+        try (var server = server("server", firstKey, secondKey, "11415,6878,0", "11416,6876,0");
+             var ingress = awaitIngress(server);
+             var host = bot("moving-window", firstKey, "engine", 55)) {
+            host.await("NPC_EVENT WORLD_READY chunks=169", Duration.ofSeconds(180));
+            host.await("NPC_EVENT WORLD_RECENTERED ", SESSION);
+            host.await("NPC_EVENT ENGINE_MOVEMENT_COMPLETE", SESSION);
+            assertEquals(0, host.exit(SESSION));
+
+            var events = Files.readAllLines(run.resolve("moving-window.log"));
+            String accepted = "NPC_EVENT COMPANION_MOVEMENT_ACCEPTED ";
+            var shifts = events.stream().filter(line -> line.startsWith("NPC_EVENT WORLD_RECENTERED ")).toList();
+            assertEquals(List.of("NPC_EVENT WORLD_RECENTERED 1426 859 1427 859 retained=156 added=13",
+                    "NPC_EVENT WORLD_RECENTERED 1427 859 1427 860 retained=156 added=13"), shifts);
+            for (String shift : shifts) {
+                String[] fields = shift.split(" ");
+                String[] crossing = events.subList(0, events.indexOf(shift)).stream().filter(line -> line.startsWith(accepted))
+                        .reduce((first, second) -> second).orElseThrow().split(" ");
+                assertEquals(new Wire.ChunkPosition(Integer.parseInt(fields[4]), Integer.parseInt(fields[5])),
+                        Wire.ChunkPosition.at(Float.parseFloat(crossing[3]), Float.parseFloat(crossing[4])));
+            }
+            int index = events.indexOf(shifts.getLast());
+            var oldCenter = new Wire.ChunkPosition(1427, 859);
+            var newCenter = new Wire.ChunkPosition(1427, 860);
+            String loaded = "NPC_EVENT CHUNK_LOADED ";
+            String unloaded = "NPC_EVENT CHUNK_UNLOADED ";
+            assertEquals(13, events.subList(0, events.indexOf(shifts.getFirst())).stream()
+                    .filter(line -> line.startsWith(unloaded)).count());
+            var entered = events.subList(index + 1, events.size()).stream().filter(line -> line.startsWith(loaded))
+                    .map(line -> line.split(" ")).map(parts -> new Wire.ChunkPosition(Integer.parseInt(parts[2]), Integer.parseInt(parts[3])))
+                    .filter(chunk -> newCenter.contains(chunk) && !oldCenter.contains(chunk)).distinct().count();
+            assertEquals(13, entered);
+            assertTrue(events.subList(index + 1, events.size()).stream().anyMatch(line -> line.startsWith(accepted)),
+                    "Expected accepted movement after the window shifted");
+            assertTrue(host.has("NPC_EVENT WORLD_RELEASED"));
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    @Test
+    void reconcilesMovementRejectedByServerOccupancy() throws Exception {
+        prepare();
+        org.junit.jupiter.api.Assumptions.assumeFalse(steam, "Uses an ordinary non-Steam player to block the route");
+        try (var server = server("server", firstKey, secondKey, true, "11417,6877,0");
+             var ingress = awaitIngress(server)) {
+            server.command("adduser fixtureobserver " + password);
+            server.await("User fixtureobserver created", SESSION);
+            try (var blocker = ordinaryBot("movement-blocker", "join", 240)) {
+                blocker.awaitAdmission(SESSION);
+                try (var host = bot("movement-correction", firstKey, "engine", 35)) {
+                    String id = host.awaitEventLine(ACTOR_ADMITTED, SESSION).substring(ACTOR_ADMITTED.length()).split(" ")[0];
+                    String accepted = "NPC_EVENT COMPANION_MOVEMENT_ACCEPTED " + id + " ";
+                    host.await(accepted, Duration.ofSeconds(180));
+                    String correction = "NPC_EVENT COMPANION_MOVEMENT_CORRECTED " + id + " ";
+                    String position = host.awaitEventLine(correction, SESSION).substring(correction.length());
+                    host.await("NPC_EVENT WALK_CORRECTED " + position + "\n", SESSION);
+                    host.await("NPC_EVENT ACTION_FAILED 1 server-correction", SESSION);
+                    blocker.await("NPC_EVENT PLAYER_UPDATE_OBSERVED " + id + " " + position, SESSION);
+                    assertEquals(0, host.exit(SESSION));
+                    String log = Files.readString(run.resolve("movement-correction.log"));
+                    int corrected = log.indexOf(correction);
+                    String before = log.substring(0, corrected);
+                    String after = log.substring(corrected);
+                    assertTrue(before.substring(before.lastIndexOf(accepted)).startsWith(accepted + position + " "));
+                    assertFalse(after.contains(accepted), "The interrupted route should stop sending movement");
+                    assertTrue(after.contains("NPC_EVENT WORLD_SYNCED "), "World streaming should continue after correction");
+                    assertTrue(after.contains("NPC_EVENT COMPANION_CLOSED"));
+                    assertTrue(after.contains("NPC_EVENT WORLD_RELEASED"));
+                    blocker.await("NPC_EVENT CHARACTER_DEPARTED " + id + "\n", SESSION);
+                }
+            }
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
 
     @Test
     void packagedContentSynchronizesAndValidates() throws Exception {
@@ -193,6 +416,13 @@ class CompanionServerIT {
     private void verifyContentGate() throws Exception {
         try (var peer = socket()) {
             long generation = negotiate(peer);
+            var payload = new ByteArrayOutputStream();
+            new DataOutputStream(payload).writeShort(768);
+            Wire.send(new DataOutputStream(peer.getOutputStream()), Wire.Kind.WORLD_BOOTSTRAP, generation, 2, payload.toByteArray());
+            assertEquals(-1, peer.getInputStream().read());
+        }
+        try (var peer = socket()) {
+            long generation = negotiate(peer);
             Wire.send(new DataOutputStream(peer.getOutputStream()), Wire.Kind.ACTOR_ACQUIRE, generation, 2);
             assertEquals(-1, peer.getInputStream().read());
         }
@@ -225,6 +455,8 @@ class CompanionServerIT {
              var second = bot("second-actor", secondKey, "engine", 50)) {
             first.await("NPC_EVENT CONTENT_VALIDATED ", SESSION);
             second.await("NPC_EVENT CONTENT_VALIDATED ", SESSION);
+            first.await("NPC_EVENT LOCAL_ACTOR_READY ", Duration.ofSeconds(180));
+            second.await("NPC_EVENT LOCAL_ACTOR_READY ", Duration.ofSeconds(180));
             int firstId = Integer.parseInt(first.awaitEventLine(ACTOR_ADMITTED, SESSION).split(" ")[2]);
             int secondId = Integer.parseInt(second.awaitEventLine(ACTOR_ADMITTED, SESSION).split(" ")[2]);
             assertNotEquals(firstId, secondId);
@@ -329,14 +561,37 @@ class CompanionServerIT {
     }
 
     private Child server(String name, ApiKey primary, ApiKey secondary) throws Exception {
-        var cache = Files.createDirectory(run.resolve(name + "-cache"));
-        var settings = Files.createDirectory(cache.resolve("Server"));
+        return server(name, primary, secondary, steam, "11417,6877,0");
+    }
+
+    private Child server(String name, ApiKey primary, ApiKey secondary, boolean fixedSpawn, String ordinarySpawn) throws Exception {
+        return server(name, primary, secondary, fixedSpawn ? "11417,6877,0" : null, ordinarySpawn);
+    }
+
+    private Child server(String name, ApiKey primary, ApiKey secondary, String companionSpawn, String ordinarySpawn) throws Exception {
+        var cache = Files.createDirectories(run.resolve((cycleFixture && name.equals("restored-server") ? "cycle-server" : name) + "-cache"));
+        var settings = Files.createDirectories(cache.resolve("Server"));
         serverMods = cache.resolve("mods");
         VanillaServerIT.stageMod(serverMods, "0.25");
+        Path serverLua = Files.createDirectories(serverMods.resolve("fixture/42/media/lua/server"));
+        Files.writeString(serverLua.resolve("NpcCompanionDoor.lua"), """
+                local trigger = getModFileReader("npc-fixture-mod", "phase3-door.txt")
+                if not trigger then return end
+                local coordinates = trigger:readLine()
+                trigger:close()
+                local x, y, z, index = string.match(coordinates, "^(%d+) (%d+) (%d+) (%d+)$")
+                local square = getCell():getGridSquare(tonumber(x), tonumber(y), tonumber(z))
+                local door = square:getObjects():get(tonumber(index))
+                assert(instanceof(door, "IsoDoor"))
+                door:ToggleDoorSilent()
+                door:sync()
+                print("NPC_FIXTURE_DOOR_TOGGLED " .. coordinates .. " " .. tostring(door:isOpen()))
+                """);
+        if (cycleFixture) installCycleMod(serverLua);
         var dependent = Files.createDirectories(serverMods.resolve("dependent/common"));
         Files.createDirectories(dependent.resolve("media/AnimSets"));
         Files.createDirectories(dependent.resolve("media/actiongroups"));
-        byte[] multiBlock = new byte[Wire.MAX_PAYLOAD + 4096];
+        byte[] multiBlock = new byte[Wire.CONTENT_BLOCK_SIZE + 4096];
         new java.util.Random(42).nextBytes(multiBlock);
         Files.write(dependent.resolve("fixture-content.bin"), multiBlock);
         Files.writeString(dependent.resolve("mod.info"), "name=NPC dependent fixture\nid=npc-dependent-mod\nrequire=" + VanillaServerIT.REQUIRED_MOD + "\n");
@@ -352,6 +607,7 @@ class CompanionServerIT {
         // active while allowing the observer to remain connected through repeated content loads.
         Files.writeString(settings.resolve("npc-bridge-fixture.ini"), """
                 Public=false
+                PauseEmpty=false
                 UPnP=false
                 Open=false
                 Mods=npc-dependent-mod
@@ -359,17 +615,21 @@ class CompanionServerIT {
                 SteamVAC=false
                 AntiCheatPlayer=3
                 Map=Muldraugh, KY
-                SpawnPoint=11417,6877,0
+                SpawnPoint=%s
                 MaxPlayers=4
                 RCONPort=0
                 DefaultPort=%d
                 UDPPort=%d
-                """.formatted(port, udp));
+                """.formatted(ordinarySpawn, port, udp));
         var command = javaCommand("2g");
-        if (steam) command.add("-Dapocbr.npcCompanion.spawn=11417,6877,0");
+        if (companionSpawn != null) command.add("-Dapocbr.npcCompanion.spawn=" + companionSpawn);
+        if (fixturePostgres != null) {
+            command.add("-Dapocbr.npcCompanion.accounts=fixture-one=" + fixtureUsername);
+            command.add("-Dapocbr.postgres.serverId=8001");
+        }
         command.addAll(List.of("-Dzomboid.steam=" + (steam ? 1 : 0),
                 "-javaagent:" + agentJar, "-Dpz.server.gui.textures=false",
-                "-Dapocbr.postgres.enabled=false", "-Dapocbr.lua.enabled=false", "-Dapocbr.npc.enabled=true",
+                "-Dapocbr.postgres.enabled=" + (fixturePostgres != null), "-Dapocbr.lua.enabled=false", "-Dapocbr.npc.enabled=true",
                 "-Dapocbr.npc.persistence.enabled=false",
                 "-Dapocbr.telemetry.endpoint=http://127.0.0.1:1", "-Dapocbr.bridge.enabled=false",
                 "-Dapocbr.steamPeer.enabled=false",
@@ -377,7 +637,70 @@ class CompanionServerIT {
                 "-cachedir=" + cache, "-servername", "npc-bridge-fixture", "-ip", LOOPBACK, "-debuglog=Network",
                 "-adminusername", "fixtureadmin", "-adminpassword", password));
         if (!steam) command.add("-nosteam");
-        return child(name, command, Map.of("APOCBR_NPC_COMPANION_API_KEYS", credential(primary) + "," + credential(secondary)));
+        var variables = new java.util.HashMap<String, String>();
+        variables.put("APOCBR_NPC_COMPANION_API_KEYS", credential(primary) + "," + credential(secondary));
+        if (fixturePostgres != null) variables.put("APOCBR_POSTGRES_URL", fixturePostgres);
+        return child(name, command, variables);
+    }
+
+    private static void installCycleMod(Path serverLua) throws IOException {
+        Files.writeString(serverLua.resolve("NpcCompanionCycle.lua"), """
+                local serverTick = 0
+                Events.EveryOneMinute.Add(function() serverTick = serverTick + 1 end)
+                local function state(player)
+                    return tostring(player:getStats():get(CharacterStat.THIRST)) .. " "
+                        .. tostring(player:getInventory():containsType("Pencil"))
+                end
+                ApocBRCompanionCommands = { FixtureCycle = {
+                    read = function(player, payload) return state(player) end,
+                    write = function(player, payload)
+                        if payload ~= "fixture" then return nil end
+                        player:getStats():set(CharacterStat.THIRST, 0.375)
+                        if not player:getInventory():containsType("Pencil") then
+                            player:getInventory():AddItem("Base.Pencil")
+                        end
+                        return state(player)
+                    end,
+                    tick = function(player, payload) return tostring(serverTick) end
+                }}
+                """);
+        var clientLua = Files.createDirectories(serverLua.resolveSibling("shared"));
+        Files.writeString(clientLua.resolve("NpcCompanionCycleClient.lua"), """
+                if not isClient() then return end
+                local step = "missing"
+                local waiting = false
+                local firstTick = true
+                Events.OnTick.Add(function()
+                    if not ApocBRCompanionSendCommand or step == "done" then return end
+                    if firstTick then
+                        firstTick = false
+                        local player = getPlayer()
+                        print("NPC_FIXTURE_CLIENT_BODY " .. player:getUsername() .. " "
+                            .. tostring(player:getStats():get(CharacterStat.THIRST)) .. " "
+                            .. tostring(player:getInventory():containsType("Pencil")))
+                    end
+                    if not waiting then waiting = ApocBRCompanionSendCommand("FixtureCycle", step, "fixture") end
+                end)
+                Events.OnServerCommand.Add(function(module, command, args)
+                    if module ~= "FixtureCycle" or command ~= step then return end
+                    waiting = false
+                    if command == "missing" and not args.accepted then
+                        print("NPC_FIXTURE_CLIENT_REJECTED")
+                        step = "read"
+                    elseif command == "read" and args.accepted then
+                        if args.payload == "0.375 true" then
+                            print("NPC_FIXTURE_CLIENT_RESTORED " .. args.payload)
+                            step = "tick"
+                        else step = "write" end
+                    elseif command == "write" and args.accepted then
+                        print("NPC_FIXTURE_CLIENT_COMMITTED " .. args.payload)
+                        step = "tick"
+                    elseif command == "tick" and args.accepted and tonumber(args.payload) > 0 then
+                        print("NPC_FIXTURE_CLIENT_SERVER_TICK " .. args.payload)
+                        step = "done"
+                    end
+                end)
+                """);
     }
 
     private Child ordinaryBot() throws Exception {
@@ -402,7 +725,7 @@ class CompanionServerIT {
     }
 
     private Child bot(String name, ApiKey key, String action, int hold, String hostname) throws Exception {
-        var command = javaCommand("1g");
+        var command = javaCommand("2g");
         command.addAll(List.of("-Djavax.net.ssl.trustStore=" + store("client-trust"),
                 "-Djavax.net.ssl.trustStorePassword=" + password, "-cp", botJar + SEP + gameJar, "cloud.apocalipse.pz.npc.Main"));
         if (!action.isEmpty()) command.add(action);

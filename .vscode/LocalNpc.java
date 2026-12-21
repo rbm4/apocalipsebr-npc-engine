@@ -1,6 +1,7 @@
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -12,7 +13,6 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 
 /** Windows development launcher for the loopback-only companion ingress. */
@@ -24,10 +24,16 @@ class LocalNpc {
     private static final int INGRESS_PORT = 16271;
     private static final int BACKEND_PORT = 16272;
     private static final String STORE_PASSWORD = "local-npc-trust";
-    private static final String ACCOUNT = "local-npc";
+    private static final String ACCOUNT = "John";
 
     public static void main(String[] args) throws Exception {
-        if (args.length < 2) throw new IllegalArgumentException("Select steam-server, gameplay-server, or npc");
+        if (args.length == 1 && "check".equals(args[0])) {
+            checkListener(INGRESS_PORT, "TLS ingress");
+            checkListener(BACKEND_PORT, "server companion backend");
+            System.out.println("NPC_LOCAL_COMPANION_READY");
+            return;
+        }
+        if (args.length < 2) throw new IllegalArgumentException("Select steam-server, gameplay-server, npc, or check");
         Files.createDirectories(STATE);
         switch (args[0]) {
             case "steam-server" -> runServer(List.of(args).subList(1, args.length), false);
@@ -39,8 +45,7 @@ class LocalNpc {
 
     private static void runServer(List<String> arguments, boolean isolated) throws Exception {
         SSLContext tls = localIdentity();
-        try (var ingress = (SSLServerSocket) tls.getServerSocketFactory().createServerSocket()) {
-            ingress.setEnabledProtocols(new String[]{"TLSv1.3"});
+        try (var ingress = new ServerSocket()) {
             ingress.bind(new InetSocketAddress(LOOPBACK, INGRESS_PORT));
             String key = secret("companion-key", "local-engine.");
             Files.writeString(STATE.resolve("companion.env"), "NPC_COMPANION_API_KEY=" + key + "\n");
@@ -58,7 +63,7 @@ class LocalNpc {
             }
             server.environment().put("APOCBR_NPC_COMPANION_API_KEYS", key);
             System.out.println("NPC_LOCAL_INGRESS 127.0.0.1:" + INGRESS_PORT);
-            Thread.startVirtualThread(() -> accept(ingress));
+            Thread.ofPlatform().daemon().name("npc-local-ingress").start(() -> accept(ingress, tls));
             int status = run(server);
             if (status != 0) throw new IOException("Dedicated server exited with status " + status);
         }
@@ -94,11 +99,20 @@ class LocalNpc {
         return tls;
     }
 
-    private static void accept(SSLServerSocket ingress) {
+    private static void checkListener(int port, String service) throws IOException {
+        try (var socket = new Socket()) {
+            socket.connect(new InetSocketAddress(LOOPBACK, port), 2_000);
+        } catch (IOException unavailable) {
+            throw new IOException("Local NPC " + service + " is unavailable on port " + port
+                    + ". Start the original JAR servertest JDWP task through LocalNpc and wait for NPC_COMPANION_LISTENING.", unavailable);
+        }
+    }
+
+    private static void accept(ServerSocket ingress, SSLContext tls) {
         while (!ingress.isClosed()) {
             try {
-                var client = (SSLSocket) ingress.accept();
-                Thread.startVirtualThread(() -> relay(client));
+                var client = ingress.accept();
+                Thread.ofPlatform().daemon().name("npc-local-peer").start(() -> relay(client, tls));
             } catch (IOException failure) {
                 if (!ingress.isClosed()) System.err.println("Local NPC TLS listener stopped: " + failure.getMessage());
                 return;
@@ -106,13 +120,16 @@ class LocalNpc {
         }
     }
 
-    private static void relay(SSLSocket client) {
-        try (client; var backend = new Socket()) {
+    private static void relay(Socket raw, SSLContext tls) {
+        try (raw; var backend = new Socket();
+             var client = (SSLSocket) tls.getSocketFactory().createSocket(raw, LOOPBACK, raw.getPort(), false)) {
+            client.setUseClientMode(false);
+            client.setEnabledProtocols(new String[]{"TLSv1.3"});
             client.setSoTimeout(20_000);
             client.startHandshake();
             backend.connect(new InetSocketAddress(LOOPBACK, BACKEND_PORT), 2_000);
             backend.setSoTimeout(20_000);
-            Thread.startVirtualThread(() -> {
+            Thread.ofPlatform().daemon().name("npc-local-forward").start(() -> {
                 try {
                     client.getInputStream().transferTo(backend.getOutputStream());
                     backend.shutdownOutput();

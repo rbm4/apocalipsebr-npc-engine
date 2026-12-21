@@ -18,6 +18,23 @@ Pass roots whose immediate subdirectories are individual mods. The command uses 
 
 ## Connect to a server
 
+The engine defaults to the RakNet transport. Set `NPC_TRANSPORT=companion` to use the patched server's dedicated TLS listener.
+
+### Companion host connection
+
+Set `NPC_HOST` and `NPC_PORT` to the service's managed TLS endpoint (default port 16271). Supply the service-issued key in `NPC_COMPANION_API_KEY` through the service environment. The engine verifies the ingress with Java's default TLS trust and sends the API key over that encrypted connection.
+
+```sh
+export NPC_TRANSPORT=companion
+export NPC_HOST=npc-bridge.example.org
+export NPC_PORT=16271
+java -cp "$BOT_JAR:$PZ_GAME_JAR" cloud.apocalipse.pz.npc.Main
+```
+
+The default `engine` command opens one host session, reports `COMPANION_AUTHORIZED` with the content status, and sends heartbeats until shutdown or disconnection. A dedicated server can host concurrent sessions with distinct API keys. Use `connect` for a handshake probe with an orderly close. `NPC_HOLD_SECONDS` can keep the probe open and `NPC_TIMEOUT_SECONDS` controls the connection and handshake deadline. Protocol v2 reports content as unavailable. Both packages must use the same original game archive. See the [wire contract](.docs/npc-companion-protocol-v2.md) and [server setup](../apocalipsebr-zomboid-patches/.docs/features/npc-companion.md).
+
+### Non-Steam RakNet connection
+
 Set `NPC_HOST`, `NPC_USERNAME`, `NPC_PASSWORD`, and `NPC_CACHE_DIR` for a non-Steam server and an ordinary account. Optional variables are `NPC_PORT` (default 16261), `NPC_LOCAL_PORT` (OS-selected by default), `NPC_SERVER_PASSWORD`, `NPC_MOD_ROOTS` (platform path-list separator), `NPC_TIMEOUT_SECONDS` (25), and `NPC_HOLD_SECONDS` (0). Account and server passwords are read from the child environment.
 
 ### Autonomous engine
@@ -28,9 +45,15 @@ A zero or unset `NPC_HOLD_SECONDS` keeps the engine running until shutdown, deat
 
 ### Interactive shell
 
-The `shell` command asks once for the ordinary account username and password (masked when launched in a terminal), then accepts `connect`, `validate-content`, `join`, `stream-world`, `walk [x,y]`, `coexist`, or `engine`. Use `help` to list commands and `exit` to quit. Server address, server password, cache directory, timeout, hold duration, and optional mod roots come from the `NPC_*` environment. Each command runs as a separate JVM process with an isolated native game session. The shell waits for that process to finish before accepting the next command. For an engine test in the shell, an unset hold duration defaults to 60 seconds.
+The `shell` command uses the selected transport. In companion mode it reads `NPC_COMPANION_API_KEY` or prompts for it, then offers `connect` for a bounded probe and `engine` for a persistent host connection. In RakNet mode it prompts for account credentials and offers the gameplay commands below. Use `help` to list commands and `exit` to quit. Each command runs in its own JVM.
 
-In VS Code, launch **NPC Engine: Interactive Shell** from `.vscode/launch.json`. It uses the repository's Windows game-install default (or `/opt/pzserver` on Linux) and targets `127.0.0.1:16261` by default; change `NPC_HOST` and, if needed, the game path/native-library options to match your server and installation. The integrated terminal is required for the credential prompts.
+### Local VS Code testing on Windows
+
+1. For the Steam server, run the user task **Start PZ Dedicated Server - original JAR servertest JDWP**. It runs the existing dedicated-server configuration with the agent and a TLS ingress on `127.0.0.1:16271`. Wait for `NPC_COMPANION_LISTENING`, then launch **NPC Engine: Interactive Shell** and enter `connect`. The launcher loads the local credential and trust store from `%LOCALAPPDATA%\ApocBR\NpcCompanion`. A Steam client may join the usual game port alongside the host session.
+2. To see an autonomous character in the world, stop the Steam task and run **Start Local PZ Server (NPC gameplay, non-Steam)**. It creates an isolated `npc-local` world and binds native RakNet to `127.0.0.1:26261`. This task also starts the local TLS ingress, so the companion shell works against the same server.
+3. After the local gameplay server is ready, run **Start Autonomous NPC Engine (local non-Steam)** or choose the matching Java launch profile. The engine signs in to a generated local account, creates or restores its character, and runs the autonomous workflow. Use **Launch PZ Client (local non-Steam)** to start the ordinary client. Add `127.0.0.1:26261` in its Join menu with a separate username and password. The isolated world spawns both nearby in Muldraugh.
+
+Companion v2 ends at host authorization. The gameplay launch exercises character admission, world loading and simulation through native RakNet. The TLS certificate generated for this loopback workflow lives in local development state.
 
 On Linux, set `PZ_HOME`, `PZ_GAME_JAR`, and `BOT_JAR` to absolute paths. Launch from the game runtime directory with the matching Linux libraries.
 

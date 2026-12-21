@@ -8,7 +8,7 @@ Enable the headless NPC engine on a Linux VPS to connect to the ApocalipseBR ded
 
 This plan extends [the headless client design, section 15](../2026-12-15-headless-bot-client-design.md#15-steam-and-non-steam-connection-feasibility) and [section 20](../2026-12-15-headless-bot-client-design.md#20-future-cross-steam-integration-authenticated-bot-host), as well as the [engine completion roadmap](2026-12-15-engine-completion-roadmap.md). Prioritize production connectivity and content synchronization before container, equipment and additional mod actions.
 
-The first deliverable is a real authenticated connection from a packaged NPC engine to a dedicated server running the patched runtime, with negotiated protocol and game versions, a server-owned content manifest identity and deterministic disconnect. A subsequently admitted bot must use the same local simulation model already exercised in the non-Steam client.
+The first deliverable is a real authenticated connection from a packaged NPC engine to a dedicated server running the patched runtime, with negotiated protocol and game versions, explicit content readiness and deterministic disconnect. A subsequently admitted bot must use the same local simulation model already exercised in the non-Steam client.
 
 New modules, settings, messages and test profiles described below are proposed implementation targets.
 
@@ -99,7 +99,10 @@ sequenceDiagram
     A-->>H: Content resources
     H->>H: Verify files and load native content
     H->>A: ContentReady (manifest identity, native checksums)
-    A->>S: Validate content and request bot lease
+    A->>S: Validate content
+    S-->>H: Content accepted
+    H->>A: ActorAcquire
+    A->>S: Request authorized bot lease
     S-->>H: Actor baseline and lease
     H->>S: Subscribe to actor view
     S-->>H: Chunk and object baselines
@@ -132,7 +135,7 @@ Names are descriptive proposals. Assign explicit type codes and versioned fields
 | `ActionRequest` / `ActionResult` | Command ID, lease, target identity, expected baseline, supported action, accepted/rejected/uncertain/confirmed outcome |
 | `AuthorityGrant` / `ZombieBaseline` / `ZombieUpdate` / `AuthorityRevoke` | Entity ID, exclusive grant generation, actor/view identity, simulation baseline and owner-validated updates |
 
-The first connection milestone needs only hello, welcome/reject, liveness, close and manifest request/response metadata. Later messages enter with their capability fixtures.
+The first connection milestone needs only hello, welcome/reject, liveness, close and content capability/readiness metadata. The welcome may report content synchronization as unavailable until M2. Include a manifest identity once a real immutable manifest exists. Later messages enter with their capability fixtures.
 
 ## 5. Mod synchronization
 
@@ -152,3 +155,138 @@ Reuse [ModCatalog](../src/main/java/cloud/apocalipse/pz/npc/content/ModCatalog.j
 Compare the host's loaded order, manifest generation, native Lua/scripts/animation checksum values against active server values. Trace `ChecksumPacket`, the Lua checksum manager, ScriptManager and animation registries to establish the exact comparison. Manifest hashes establish downloaded bytes; native checksums establish content interpreted by the game. Preserve client/server/shared Lua checksum contributions. Continue restricted headless script execution until each gameplay action has a tested compatibility record.
 
 If content changes, reject admission with a structured stale-manifest or content-mismatch result. Synchronization may take minutes, so use independent transfer deadlines and heartbeat handling.
+
+## 6. Work breakdown by repository
+
+### Server agent — apocalipsebr-zomboid-patches
+
+Create a new agent feature namespace, proposed `cloud.apocalipse.pz.agent.features.npchost`, owning the companion endpoint. Build and package it with the existing shared agent pipeline. The existing server-owned NPC module provides relevant native implementation examples and retains separate simulation ownership.
+
+| Work item | Implementation locations and expectations |
+| --- | --- |
+| Register module | [AgentModules.java](../../apocalipsebr-zomboid-patches/src/main/java/cloud/apocalipse/pz/agent/AgentModules.java), [AgentConfiguration.java](../../apocalipsebr-zomboid-patches/src/main/java/cloud/apocalipse/pz/agent/config/AgentConfiguration.java), resource configuration, new module. Explicit feature enablement, disabled reason, config validation and required hook checks. Default disabled until accepted. |
+| Lifecycle and listener | Follow agent lifecycle and [NpcServerLoopVisitor](../../apocalipsebr-zomboid-patches/src/main/java/cloud/apocalipse/pz/agent/features/npc/NpcServerLoopVisitor.java) owner-thread pattern. Start when the dedicated runtime and world are ready. Socket workers perform I/O, authentication and framing. The server simulation owner drains bounded accepted-command queues. Stop admission first, release native resources on the owner at world replacement and quit, then join workers and close the endpoint. |
+| Protocol and registry | Implement versioned messages, limits, session generations, host authorization, actor leases and capability dispatch. Accept protocol messages with explicit handler registration and validation. |
+| Mod content service | Snapshot the effective mod registry, publish hashes/manifests and serve permitted resources through authenticated bulk requests. Record server content readiness and native checksum comparison. |
+| Actor and interest adapters | Inspect [ServerHumanFactory](../../apocalipsebr-zomboid-patches/src/main/java/cloud/apocalipse/pz/agent/features/npc/ServerHumanFactory.java), [NpcActorRuntime](../../apocalipsebr-zomboid-patches/src/main/java/cloud/apocalipse/pz/agent/features/npc/NpcActorRuntime.java), [ServerHumanTransport](../../apocalipsebr-zomboid-patches/src/main/java/cloud/apocalipse/pz/agent/features/npc/ServerHumanTransport.java) and PlayerDataRequest hooks. Reserve a collision-free presentation ID in coordination with existing allocation policy (the documented native NPC pool is 768–1023). Keep logical bot identity separate from lease and native ID. Integrate world membership, observer relevance, profile ownership and removal with explicit owner-thread lifecycle. |
+| Gameplay adapter | Map each supported companion operation to verified native services, including movement correction, exact door-object resolution, reachability, action validation and replication. Reuse native observer serialization with the server's real Steam mode and correct NPC identity metadata. |
+| Zombie authority adapter | Audit NetworkZombieManager, NetworkZombiePacker and the agent's authority hooks. Maintain one authoritative owner per zombie, explicit grant/revoke and baseline, accepted movement/update rules, normal-client handoff and cleanup on loss. Preserve server-owned simulation for ungranted entities. |
+| Verification | Add protocol unit and golden-frame tests, hook installation checks, behavior assertions in the isolated patched server and feature documentation in the patches repository. |
+
+Server-native NPC registration currently constructs original IsoPlayer actors, maintains an independent presentation identity pool and publishes them with native player packets. Its ownership and membership scheme differs from ordinary connected players. Reuse relevant mechanics after tracing them for a remotely simulated actor. Each remote bot must have one simulation owner even when features from the existing server NPC module are enabled.
+
+#### Server thread and resource ownership
+
+The server loop hook in the existing NPC feature executes after LoginQueue.update in the active simulation branch of GameServer.main. Confirm the chosen companion tick runs in the appropriate world and shutdown boundaries for the current build. Network I/O can authenticate and validate message shape, sequence and size outside this tick. Actor lookup, authoritative validation, native mutation, lease changes, snapshot capture and observer publication occur on the server owner. Apply a bounded work/time budget per tick. Publish detached results to the I/O workers. File hashing, packaging and bulk transfer execute independently of simulation.
+
+During disconnect, revoke grants and subscriptions, stop intake, retire or checkpoint the actor according to the selected persistence policy, remove its native presentation and retire its lease. World generation changes invalidate all associated ownership. Orderly quit must reach the owner-thread cleanup before native world teardown.
+
+### Client — apocalipsebr-npc-engine
+
+Add companion mode alongside the existing non-Steam mode. Preserve the testing shell and vanilla integration profile.
+
+| Work item | Implementation locations and expectations |
+| --- | --- |
+| Bootstrap | Extend [ConnectionConfig](../src/main/java/cloud/apocalipse/pz/npc/bootstrap/ConnectionConfig.java) and [Main](../src/main/java/cloud/apocalipse/pz/npc/Main.java) with explicit transport selection, host endpoint and credential references. Normal engine startup initiates the selected transport automatically. Preserve ordinary account credentials and defaults for non-Steam fixture runs. |
+| Protocol transport | Put TLS session connection, frame codec, correlation, heartbeat and close handling under transport/protocol packages. Workers exchange immutable messages. The session simulation thread owns native client state. |
+| Session split | Keep legacy admission through LoginSession and CharacterAdmission. Add a companion session coordinator with host/content/actor/view readiness. Identify common simulation entry points and a narrow boundary for the resources and capabilities they consume. |
+| Content provider | Acquire and verify manifest artifacts, maintain persistent content cache and stage selected directories for the existing native loader. Return actionable missing-resource, incompatible-build, digest and checksum errors. |
+| World and actor | Reuse native chunk decoding and integration in WorldStream where payload contracts match. Restore local IsoPlayer from an explicit actor baseline. Map view/object revisions before marking world ready. Provide detached typed observations and commands. |
+| Actions and movement | Keep autonomous policy and native movement/timed-action tick ownership independent of transport. Map the supported door lifecycle and movement to companion commands, with authoritative results and corrections reconciled locally. |
+| Delegated zombies | Reuse the native CPU update path in CoexistenceSession after mapping its currently RakNet-coupled connection assumptions. Process grants/revocations, verify ownership generation and publish only authorized updates. |
+| Recovery | Invalidate action references and views on disconnect, stop delegated ticks immediately, release local resources, reconnect with bounded backoff for recoverable failures, and restore fresh baselines before issuing further actions. |
+
+Keep one authoritative versioned wire specification with golden byte fixtures consumed by both repositories. A future shared protocol artifact should be small, versioned, reproducibly built and free of game-native classes. Either runtime can be built independently against its original JAR. Cross-repository integration tests consume both packaged artifacts explicitly.
+
+## 7. Patched integration testing flow
+
+The production server runtime is the original game archive plus Byte Buddy instrumentation from the patches agent. The patches [build and launch instructions](../../apocalipsebr-zomboid-patches/README.md) and [ServerTestContext](../../apocalipsebr-zomboid-patches/src/test/java/cloud/apocalipse/pz/agent/integration/ServerTestContext.java) already implement isolated original-JAR plus `-javaagent` startup. Extend that approach for cross-project testing.
+
+### Test lanes
+
+| Lane | Server process | Client process | Acceptance |
+| --- | --- | --- | --- |
+| V — vanilla control | Original JAR, `-Dzomboid.steam=0 -nosteam`, agent absent | Existing non-Steam engine | Retain working login, content validation, door workflow, walking, zombie handoff and death scenarios. |
+| P — patched non-Steam | Same matched original JAR plus agent, `-Dzomboid.steam=0 -nosteam`, isolated companion enabled | Companion engine; optional ordinary non-Steam observer | Exercise real agent installation, host protocol, content and later gameplay in a repeatable local live-world fixture. |
+| S — patched Steam | Matched original JAR plus agent, Steam initialization enabled and confirmed, companion endpoint | Companion engine without Steam account; real authorized ordinary Steam client in observer scenarios | Verify coexistence of listeners, Steam-specific content and identity branches, correct observer packets and normal Steam admission/disconnect. |
+| L — Linux deployment | Matched Linux runtime, agent, production-like configuration in an isolated environment | Packaged Linux engine on a separate process/host | Verify libraries, actual endpoint configuration, content caching, restart, recovery and bounded resource operation. |
+
+Keep V for regression coverage. P provides repeatable implementation feedback. S is mandatory for Steam deployment acceptance. L is production-target validation. The current agent integration fixture is deliberately non-Steam. Introduce Steam as an explicit opt-in configuration with authorized Steam availability and appropriate Workshop content. Verify the actual initialized server mode in evidence.
+
+### Build and launch
+
+1. Resolve the original game JAR and matching native/resource installation. Record the build fingerprint in both repositories.
+2. Build the shaded agent artifact against the selected original archive. Run feature contract tests and hook installation checks.
+3. Build the NPC engine against the matching archive. Run unit and wire golden-frame tests.
+4. Extend the NPC engine integration harness with an explicit patched-server fixture accepting a packaged agent path, server mode, runtime path, game JAR, companion endpoint settings and test credentials. Proposed Maven profile `server-bridge-integration`, proposed property `pz.it.agent.jar`, explicit Steam test mode. Validate inputs and fail early for missing/incompatible artifacts. Reuse agent integration launch conventions and hook checks.
+5. Launch the original game server with the shaded agent, matching working directory and libraries, temporary configuration/cache/world, independent test ports and feature-selected agent configuration. Wait for native server readiness, companion hook readiness and endpoint readiness. Start the bot afterward.
+6. Launch the packaged engine in companion mode with the fixture endpoint, authorized host credentials and initially empty content cache. Where an observer is required, launch a separate ordinary client process and account.
+7. Observe host, actor and world results in the server's production code and client. Retain logs, authoritative state, native packet contract evidence, deadlines, artifact fingerprints and shutdown/cleanup results. Redact credentials and private caches in exported artifacts.
+
+The patched non-Steam child JVM includes `-javaagent:/absolute/path/to/apocbr-agent.jar -Dzomboid.steam=0` and passes `-nosteam` to `zombie.network.GameServer`. The patched Steam child includes the same agent argument, uses `-Dzomboid.steam=1` and omits `-nosteam`. Both use the matching original game archive on the classpath and the appropriate native library path, with the companion endpoint enabled by fixture configuration. Verify the loaded agent hooks and observed Steam mode in each child log.
+
+Representative proposed build invocation after the profile is implemented:
+
+```sh
+# apocalipsebr-zomboid-patches
+mvn clean package -Dpz.game.jar=/absolute/path/to/projectzomboid.jar
+
+# apocalipsebr-npc-engine
+mvn verify -Pserver-bridge-integration \
+  -Dpz.game.jar=/absolute/path/to/projectzomboid.jar \
+  -Dpz.it.home=/absolute/path/to/game/runtime \
+  -Dpz.it.agent.jar=/absolute/path/to/apocalipsebr-zomboid-patches/target/apocbr-agent.jar
+```
+
+The agent repository retains its standalone integration suite. CI should consume the agent artifact from a specified revision and the matching bot artifact, fail on incompatible fingerprints, and record both revisions and digests. Fixture worlds, configurations, database instances, caches and accounts are independent of production. Use selected external Steam credentials only in the deliberately authorized Steam lane. CI can run V and P without ordinary Steam clients; full S may require a controlled host and a real Steam-connected observer.
+
+### Acceptance scenarios
+
+| Scenario | Required assertions |
+| --- | --- |
+| Listener and native networking | Feature disabled leaves no companion listener. Feature enabled binds one independently configured endpoint. Ordinary connection and server shutdown remain correct, including Steam mode. |
+| Host handshake | Authorized host negotiates a protocol/build combination, receives manifest identity and completes a round trip. Unknown credentials, incompatible protocol/build, malformed/oversized frames, replayed generation and unauthorized operations are rejected. |
+| Mod acquisition | Empty cache receives selected mod order and manifest; download dependencies and versioned trees, native loader produces three matching checksums. Warm-cache reuse succeeds. Reject stale generation, corrupt archive and checksum mismatch. Use deterministic local content in P and actual server-installed Workshop content in S. |
+| One bot identity | Acquire an authorized key, restore a valid profile, allocate unique online identity, reject duplicate lease and foreign key, demonstrate normal slot allocation. Separate observer verifies registration and removal. |
+| Initial world view | Reconstruct a valid chunk window and exact native square/door identities. Verify baseline-before-delta handling, stale-view rejection and resynchronization after invalidation. |
+| Walking | Publish actual local movement, server accepts legal steps and relays them to an ordinary observer. Rejected or corrected movement reconciles the local actor. |
+| Door action | Through the companion, approach, operate and confirm opening, cross and confirm closure of the same native door. Test inaccessible/locked door, external change while queued, interruption before committed effect and disconnect with uncertain effect. |
+| Steam packet contracts | Encode and decode selected contracts for both native modes. Assert exact field consumption, especially consecutive scoreboard entries and ConnectedPlayer metadata after the optional Steam ID. In S, a genuine Steam observer sees the bot appear, move, act and disappear. Preserve native visibility permissions and verify selected scoreboard behavior. |
+| Delegated zombies | Acquire an identified zombie baseline, simulate motion locally while walking and acting, publish accepted updates, transfer ownership to/from an ordinary player, verify exclusive ownership and cleanup on host loss. |
+| Operational recovery | Drop during handshake, transfer, view baseline and running action. Reconnect with fresh generations, reject old commands, restore expected state without duplicate actors/effects, release authority and stop cleanly on server quit. |
+
+For each scenario assert authoritative server state and client outcomes separately. A successful connection or host log establishes only the corresponding stage. Steam contract fixtures exercise native serializers with correct role and identity metadata while maintaining the native process mode.
+
+## 8. Ordered implementation milestones
+
+Each milestone ends at an independently verifiable result. The initial handshake can be delivered before implementing future gameplay handlers.
+
+| Milestone | Server-agent work | NPC-engine work | Completion gate |
+| --- | --- | --- | --- |
+| M0 — Runtime and protocol contracts | Match current archive, verify existing hook contracts, audit Steam/native ownership and write initial message specification. | Record current behavior and transport dependencies, establish golden frames and runtime compatibility rules. | Both builds use selected archives; ledger and protocol contract identify first supported messages and Steam boundaries. |
+| M1 — Authenticated host connection | Independent listener module, configuration, TLS identity, lifecycle, bounded framing, content capability/readiness and host session registry. | Companion connector and startup selection, hello/welcome/reject, heartbeat and orderly close. | Packaged engine automatically establishes one authorized session with patched dedicated server in P. Invalid credentials and protocol/build mismatches fail cleanly. Independent listener connectivity with actual Steam initialization is demonstrated in S. |
+| M2 — Server-driven content | Snapshot active mod registry, manifest, authorized downloads and checksum readiness. | Empty-cache download, atomic verify/install, native loading and content handshake. | Local fixture and Workshop fixture synchronize exactly, warm cache works, changed content fails admission until reconciled. |
+| M3 — Actor lease and one subscribed view | Explicit bot registration, profile, online identity, observer announcements, subscription and world state. | Restore local actor/native view with generation-bound readiness. | One authoritative bot and reconstructed streamed view; duplicate lease and resync cases pass; ordinary observer can see the bot appear and disappear. |
+| M4 — Existing gameplay loop | Validated movement and door operation adapter; server-correlated state/result messages. | Reuse the autonomous session, movement and door behavior with companion transport. | Walking, opening, crossing and closing the same door are server-confirmed and Steam-observable; rejection and interruption cases pass. |
+| M5 — Delegated zombie coexistence | Explicit grants/handoff, accepted updates, ordinary client coexistence and owner cleanup. | Bind native zombie simulation to granted entities and publish validated updates while walking and interacting. | Server-confirmed motion with exclusive delegation, handoff and cleanup under simultaneous ordinary-player activity. |
+| M6 — Recovery and deployment | Reconnect/drain policy, persistent profile and effect reconciliation, metrics and resource limits. | Supervision, cache reuse, Linux runtime, fresh baselines and safe shutdown. | Repeat gameplay on Linux against a patched Steam-enabled server and recover from host/server loss within agreed resource limits. |
+
+### Immediate next implementation session — M0 and M1
+
+1. Resolve the shared runtime fingerprint. Verify the patches agent packages and starts under that exact build in an isolated fixture.
+2. Write the initial wire specification for handshake, version negotiation, errors, liveness and closure, including host identity and one future bot allowance.
+3. Add the dedicated agent listener module and production lifecycle hooks with explicit readiness, authorization, resource bounds and shutdown.
+4. Add the NPC engine companion connector and select it through configuration at initialization.
+5. Extend the integration fixture to launch the original server plus packaged agent. Verify successful and denied host sessions, cleanup and vanilla regression. Exercise the opt-in Steam-enabled server lane before declaring Steam coexistence.
+
+The M1 gate is a mutually authenticated, version-negotiated host connection with observable server-side session ownership and cleanup. Content distribution is M2. Actor admission and local simulation follow the subsequent gates. Native inventory, equipment and additional gameplay-mod actions resume after the existing movement/door and zombie capabilities work through the production connection path.
+
+## References
+
+- [Headless bot client design, section 15](../2026-12-15-headless-bot-client-design.md#15-steam-and-non-steam-connection-feasibility) and [section 20](../2026-12-15-headless-bot-client-design.md#20-future-cross-steam-integration-authenticated-bot-host)
+- [NPC engine completion roadmap](2026-12-15-engine-completion-roadmap.md)
+- [Patches agent architecture and original-JAR development](../../apocalipsebr-zomboid-patches/.docs/architecture/README.md)
+- [Patches NPC engine ownership and integration guide](../../apocalipsebr-zomboid-patches/.docs/features/npc-engine.md)
+- [Patches Steam peer messaging](../../apocalipsebr-zomboid-patches/.docs/features/steam-peer-messaging.md) — existing Steam-native transport and worker/owner-thread patterns
+- [Patches server integration suite](../../apocalipsebr-zomboid-patches/.docs/validation/server-integration.md)
+- [NPC engine runtime and fixture instructions](../README.md)

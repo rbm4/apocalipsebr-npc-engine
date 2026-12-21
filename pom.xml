@@ -96,12 +96,39 @@
             <build><plugins><plugin>
                 <artifactId>maven-failsafe-plugin</artifactId>
                 <version>3.5.4</version>
-                <configuration><systemPropertyVariables>
+                <configuration><includes><include>**/VanillaServerIT.java</include></includes><systemPropertyVariables>
                     <pz.it.home>${pz.it.home}</pz.it.home>
                     <pz.it.jar>${pz.game.jar}</pz.it.jar>
                     <pz.it.artifact>${project.build.directory}/${project.build.finalName}.jar</pz.it.artifact>
                     <pz.it.output>${project.build.directory}/server-integration</pz.it.output>
                 </systemPropertyVariables></configuration>
+                <executions><execution><goals><goal>integration-test</goal><goal>verify</goal></goals></execution></executions>
+            </plugin></plugins></build>
+        </profile>
+        <profile>
+            <id>server-bridge-integration</id>
+            <properties>
+                <pz.it.agent.jar>unspecified</pz.it.agent.jar>
+                <pz.it.mode>non-steam</pz.it.mode>
+                <pz.it.startupSeconds>240</pz.it.startupSeconds>
+            </properties>
+            <build><plugins><plugin>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <version>3.5.4</version>
+                <configuration>
+                    <includes><include>**/CompanionServerIT.java</include></includes>
+                    <reportsDirectory>${project.build.directory}/failsafe-bridge-${pz.it.mode}</reportsDirectory>
+                    <summaryFile>${project.build.directory}/failsafe-bridge-${pz.it.mode}/failsafe-summary.xml</summaryFile>
+                    <systemPropertyVariables>
+                        <pz.it.home>${pz.it.home}</pz.it.home>
+                        <pz.it.jar>${pz.game.jar}</pz.it.jar>
+                        <pz.it.artifact>${project.build.directory}/${project.build.finalName}.jar</pz.it.artifact>
+                        <pz.it.output>${project.build.directory}/server-bridge-integration</pz.it.output>
+                        <pz.it.agent.jar>${pz.it.agent.jar}</pz.it.agent.jar>
+                        <pz.it.mode>${pz.it.mode}</pz.it.mode>
+                        <pz.it.startupSeconds>${pz.it.startupSeconds}</pz.it.startupSeconds>
+                    </systemPropertyVariables>
+                </configuration>
                 <executions><execution><goals><goal>integration-test</goal><goal>verify</goal></goals></execution></executions>
             </plugin></plugins></build>
         </profile>

@@ -1,5 +1,6 @@
 package cloud.apocalipse.pz.npc.bootstrap;
 
+import cloud.apocalipse.pz.companion.Wire.ApiKey;
 import java.io.File;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -11,6 +12,27 @@ import java.util.regex.Pattern;
 public record ConnectionConfig(String host, int port, int localPort, String username, String password,
         String serverPassword, Path cache, List<Path> modRoots, Duration timeout, Duration hold, boolean reloadCenter,
         PathTarget walkTarget) {
+    public enum Transport {
+        RAKNET, COMPANION;
+
+        public static Transport fromEnvironment(Map<String, String> env) {
+            return switch (env.getOrDefault("NPC_TRANSPORT", "raknet")) {
+                case "raknet" -> RAKNET;
+                case "companion" -> COMPANION;
+                default -> throw new IllegalArgumentException("NPC_TRANSPORT must be raknet or companion");
+            };
+        }
+    }
+
+    public record Companion(String host, int port, ApiKey apiKey, Duration timeout, Duration hold) {
+        public static Companion fromEnvironment(Map<String, String> env) {
+            return new Companion(required(env, "NPC_HOST"), number(env, "NPC_PORT", 16271, 1, 65535),
+                    ApiKey.parse(required(env, "NPC_COMPANION_API_KEY")),
+                    Duration.ofSeconds(number(env, "NPC_TIMEOUT_SECONDS", 10, 1, 300)),
+                    Duration.ofSeconds(number(env, "NPC_HOLD_SECONDS", 0, 0, 300)));
+        }
+    }
+
     public static ConnectionConfig fromEnvironment(Map<String, String> env) {
         return new ConnectionConfig(required(env, "NPC_HOST"), number(env, "NPC_PORT", 16261, 1, 65535),
                 number(env, "NPC_LOCAL_PORT", 0, 0, 65535), required(env, "NPC_USERNAME"),

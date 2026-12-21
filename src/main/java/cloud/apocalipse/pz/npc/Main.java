@@ -5,6 +5,7 @@ import cloud.apocalipse.pz.npc.compatibility.GameBuild;
 import cloud.apocalipse.pz.npc.content.DefinitionLoader;
 import cloud.apocalipse.pz.npc.content.ModCatalog;
 import cloud.apocalipse.pz.npc.session.LoginSession;
+import cloud.apocalipse.pz.npc.transport.CompanionConnection;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -84,6 +85,15 @@ public final class Main {
         }, "npc-shutdown");
         Runtime.getRuntime().addShutdownHook(hook);
         try {
+            if (ConnectionConfig.Transport.fromEnvironment(environment) == ConnectionConfig.Transport.COMPANION) {
+                if (goal != LoginSession.Goal.CONNECTION && goal != LoginSession.Goal.ENGINE) {
+                    throw new IllegalArgumentException("Companion mode currently supports engine and connect");
+                }
+                var config = ConnectionConfig.Companion.fromEnvironment(environment);
+                LoginSession.event("RUNTIME_VALIDATED", build.sha256(), "companion");
+                new CompanionConnection(config, build, stopping).run(goal == LoginSession.Goal.ENGINE);
+                return 0;
+            }
             var config = ConnectionConfig.fromEnvironment(environment);
             if ("1".equals(System.getProperty("zomboid.steam"))) {
                 throw new IOException("The supported transport mode is non-Steam");

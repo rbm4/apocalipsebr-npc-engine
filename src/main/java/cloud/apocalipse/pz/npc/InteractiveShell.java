@@ -1,5 +1,6 @@
 package cloud.apocalipse.pz.npc;
 
+import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.Transport;
 import java.io.BufferedReader;
 import java.io.Console;
 import java.io.IOException;
@@ -26,18 +27,21 @@ final class InteractiveShell {
         var console = System.console();
         var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         System.out.println("NPC Engine interactive shell. Type help for commands or exit to quit.");
-        if (console == null) {
-            System.out.println("No terminal console detected; password input will be visible.");
+        var transport = Transport.fromEnvironment(System.getenv());
+        Map<String, String> credentials;
+        if (transport == Transport.COMPANION) {
+            String apiKey = System.getenv("NPC_COMPANION_API_KEY");
+            if (apiKey == null || apiKey.isBlank()) apiKey = readSecret(console, input, "API key: ");
+            if (apiKey == null) return;
+            credentials = Map.of("NPC_COMPANION_API_KEY", apiKey);
+        } else {
+            String username = readUsername(console, input);
+            if (username == null) return;
+            String password = readSecret(console, input, "Password: ");
+            if (password == null) return;
+            credentials = Map.of("NPC_USERNAME", username, "NPC_PASSWORD", password);
         }
-
-        String username = readUsername(console, input);
-        if (username == null) {
-            return;
-        }
-        String password = readPassword(console, input);
-        if (password == null) {
-            return;
-        }
+        printHelp(transport);
 
         var active = new AtomicReference<Process>();
         Thread shutdownHook = new Thread(() -> {
@@ -46,7 +50,7 @@ final class InteractiveShell {
         }, "npc-shell-shutdown");
         Runtime.getRuntime().addShutdownHook(shutdownHook);
         try {
-            commandLoop(input, username, password, active);
+            commandLoop(input, transport, credentials, active);
         } finally {
             try {
                 Runtime.getRuntime().removeShutdownHook(shutdownHook);
@@ -72,13 +76,14 @@ final class InteractiveShell {
         }
     }
 
-    private static String readPassword(Console console, BufferedReader input) throws IOException {
+    private static String readSecret(Console console, BufferedReader input, String prompt) throws IOException {
+        if (console == null) System.out.println("No terminal console detected; credential input will be visible.");
         while (true) {
             String password;
             if (console == null) {
-                password = readLine(input, "Password: ");
+                password = readLine(input, prompt);
             } else {
-                char[] characters = console.readPassword("Password: ");
+                char[] characters = console.readPassword("%s", prompt);
                 if (characters == null) {
                     return null;
                 }
@@ -101,7 +106,7 @@ final class InteractiveShell {
         return input.readLine();
     }
 
-    private static void commandLoop(BufferedReader input, String username, String password,
+    private static void commandLoop(BufferedReader input, Transport transport, Map<String, String> credentials,
             AtomicReference<Process> active)
             throws IOException, InterruptedException {
         while (true) {
@@ -118,7 +123,7 @@ final class InteractiveShell {
                 return;
             }
             if ("help".equalsIgnoreCase(parts[0])) {
-                printHelp();
+                printHelp(transport);
                 continue;
             }
             Command command = parse(parts);
@@ -126,7 +131,11 @@ final class InteractiveShell {
                 System.out.println("Unknown command or invalid arguments. Type help for available commands.");
                 continue;
             }
-            int status = execute(command, username, password, active);
+            if (transport == Transport.COMPANION && !List.of("connect", "engine").contains(command.action())) {
+                System.out.println("Companion commands are connect and engine. Use RakNet for character and world commands.");
+                continue;
+            }
+            int status = execute(command, credentials, active);
             System.out.println("Command finished with status " + status + ".");
         }
     }
@@ -146,7 +155,7 @@ final class InteractiveShell {
         return null;
     }
 
-    private static int execute(Command command, String username, String password, AtomicReference<Process> active)
+    private static int execute(Command command, Map<String, String> credentials, AtomicReference<Process> active)
             throws IOException, InterruptedException {
         List<String> arguments = new ArrayList<>();
         arguments.add(Path.of(System.getProperty("java.home"), "bin", isWindows() ? "java.exe" : "java").toString());
@@ -162,8 +171,7 @@ final class InteractiveShell {
 
         var builder = new ProcessBuilder(arguments).inheritIO();
         Map<String, String> environment = builder.environment();
-        environment.put("NPC_USERNAME", username);
-        environment.put("NPC_PASSWORD", password);
+        environment.putAll(credentials);
         if ("engine".equals(command.action())) {
             environment.putIfAbsent("NPC_HOLD_SECONDS", "60");
         }
@@ -201,8 +209,15 @@ final class InteractiveShell {
         return System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win");
     }
 
-    private static void printHelp() {
+    private static void printHelp(Transport transport) {
         System.out.println("Commands:");
+        if (transport == Transport.COMPANION) {
+            System.out.println("  connect          Authenticate the NPC host and run a bounded TLS probe");
+            System.out.println("  engine           Keep the authenticated companion host session running until shutdown");
+            System.out.println("  help             Show this help");
+            System.out.println("  exit             Quit the shell");
+            return;
+        }
         System.out.println("  connect          Authenticate and verify account admission");
         System.out.println("  validate-content Load local required mods and validate checksums");
         System.out.println("  join             Load or create the primary character");

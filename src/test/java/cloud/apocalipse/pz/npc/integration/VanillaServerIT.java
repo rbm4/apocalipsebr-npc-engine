@@ -600,13 +600,13 @@ class VanillaServerIT {
         }
     }
 
-    private static final class Child implements AutoCloseable {
+    static final class Child implements AutoCloseable {
         private final Process process;
         private final Path log;
         private final BufferedWriter input;
         private final Thread output;
 
-        private Child(Process process, Path log, List<String> secrets) {
+        Child(Process process, Path log, List<String> secrets) {
             this.process = process;
             this.log = log;
             input = new BufferedWriter(new OutputStreamWriter(process.getOutputStream()));
@@ -652,7 +652,7 @@ class VanillaServerIT {
             long deadline = System.nanoTime() + timeout.toNanos();
             while ((alive() || output.isAlive()) && System.nanoTime() < deadline) {
                 if (Files.isRegularFile(log) && Files.readAllLines(log).stream()
-                        .filter(line -> line.startsWith(event)).count() >= count) {
+                        .filter(line -> line.contains(event)).count() >= count) {
                     return;
                 }
                 Thread.sleep(100);
@@ -674,8 +674,8 @@ class VanillaServerIT {
 
         String awaitEventLine(String marker, Duration timeout) throws Exception {
             await(marker, timeout);
-            return Files.readAllLines(log).stream().filter(value -> value.startsWith(marker)).reduce((first, second) -> second)
-                    .orElseThrow();
+            return Files.readAllLines(log).stream().filter(value -> value.contains(marker))
+                    .map(value -> value.substring(value.indexOf(marker))).reduce((first, second) -> second).orElseThrow();
         }
 
         @Override public void close() throws InterruptedException {

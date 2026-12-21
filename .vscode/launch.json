@@ -5,26 +5,47 @@
             "type": "java",
             "name": "NPC Engine: Interactive Shell",
             "request": "launch",
+            "javaExec": "C:/Program Files/Java/jdk-25/bin/java.exe",
             "mainClass": "cloud.apocalipse.pz.npc.Main",
             "args": "shell",
             "console": "integratedTerminal",
-            "cwd": "Z:\\SteamLibrary\\steamapps\\common\\ProjectZomboid",
-            "vmArgs": "--enable-native-access=ALL-UNNAMED -Djava.awt.headless=true -Dzomboid.steam=0 -Djava.library.path=\"Z:\\SteamLibrary\\steamapps\\common\\ProjectZomboid\"",
+            "cwd": "${workspaceFolder}",
+            "classPaths": [
+                "${workspaceFolder}/target/apocalipsebr-npc-engine-0.1.0-SNAPSHOT.jar",
+                "Z:/SteamLibrary/steamapps/common/ProjectZomboid/projectzomboid.jar"
+            ],
+            "preLaunchTask": "Build local NPC engine",
+            "vmArgs": "-Djavax.net.ssl.trustStore=\"${env:LOCALAPPDATA}/ApocBR/NpcCompanion/trust.p12\" -Djavax.net.ssl.trustStorePassword=local-npc-trust",
+            "envFile": "${env:LOCALAPPDATA}/ApocBR/NpcCompanion/companion.env",
             "env": {
+                "NPC_TRANSPORT": "companion",
                 "NPC_HOST": "127.0.0.1",
-                "NPC_PORT": "16261",
-                "NPC_CACHE_DIR": "${workspaceFolder}\\target\\npc-cache",
-                "NPC_TIMEOUT_SECONDS": "25",
-                "NPC_HOLD_SECONDS": "60",
-                "NPC_SERVER_PASSWORD": "",
-                "NPC_MOD_ROOTS": ""
-            },
-            "linux": {
-                "cwd": "/opt/pzserver",
-                "vmArgs": "--enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED -Djava.awt.headless=true -Dzomboid.steam=0 -Djava.library.path=/opt/pzserver:/opt/pzserver/linux64:/opt/pzserver/java",
-                "env": {
-                    "NPC_CACHE_DIR": "${workspaceFolder}/target/npc-cache"
-                }
+                "NPC_PORT": "16271",
+                "NPC_HOLD_SECONDS": "10"
+            }
+        },
+        {
+            "type": "java",
+            "name": "NPC Engine: Autonomous Gameplay (local non-Steam)",
+            "request": "launch",
+            "javaExec": "C:/Program Files/Java/jdk-25/bin/java.exe",
+            "mainClass": "cloud.apocalipse.pz.npc.Main",
+            "args": "engine",
+            "console": "integratedTerminal",
+            "cwd": "Z:/SteamLibrary/steamapps/common/ProjectZomboid",
+            "classPaths": [
+                "${workspaceFolder}/target/apocalipsebr-npc-engine-0.1.0-SNAPSHOT.jar",
+                "Z:/SteamLibrary/steamapps/common/ProjectZomboid/projectzomboid.jar"
+            ],
+            "preLaunchTask": "Build local NPC engine",
+            "vmArgs": "--enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED -Djava.awt.headless=true -Dzomboid.steam=0 -Djava.library.path=\"Z:/SteamLibrary/steamapps/common/ProjectZomboid;Z:/SteamLibrary/steamapps/common/ProjectZomboid/win64\"",
+            "envFile": "${env:LOCALAPPDATA}/ApocBR/NpcCompanion/gameplay.env",
+            "env": {
+                "NPC_TRANSPORT": "raknet",
+                "NPC_HOST": "127.0.0.1",
+                "NPC_PORT": "26261",
+                "NPC_HOLD_SECONDS": "0",
+                "NPC_CACHE_DIR": "${env:LOCALAPPDATA}/ApocBR/NpcCompanion/gameplay-npc"
             }
         }
     ]

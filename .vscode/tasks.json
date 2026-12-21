@@ -1,0 +1,88 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build local NPC engine",
+            "type": "shell",
+            "command": "mvn",
+            "args": [
+                "package",
+                "-DskipTests"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}",
+                "env": {
+                    "JAVA_HOME": "C:/Program Files/Java/jdk-25"
+                }
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "Build local NPC server agent",
+            "type": "shell",
+            "command": "mvn",
+            "args": [
+                "package",
+                "-DskipTests"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}/../apocalipsebr-zomboid-patches",
+                "env": {
+                    "JAVA_HOME": "C:/Program Files/Java/jdk-25"
+                }
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "Start Local PZ Server (NPC gameplay, non-Steam)",
+            "type": "process",
+            "command": "C:/Program Files/Java/jdk-25/bin/java.exe",
+            "args": [
+                "${workspaceFolder}/.vscode/LocalNpc.java",
+                "gameplay-server",
+                "${workspaceFolder}/../apocalipsebr-zomboid-patches/target/apocbr-agent.jar"
+            ],
+            "options": {
+                "cwd": "Z:/SteamLibrary/steamapps/common/ProjectZomboid"
+            },
+            "dependsOn": "Build local NPC server agent",
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated"
+            }
+        },
+        {
+            "label": "Start Autonomous NPC Engine (local non-Steam)",
+            "type": "process",
+            "command": "C:/Program Files/Java/jdk-25/bin/java.exe",
+            "args": [
+                "${workspaceFolder}/.vscode/LocalNpc.java",
+                "npc",
+                "${workspaceFolder}/target/apocalipsebr-npc-engine-0.1.0-SNAPSHOT.jar",
+                "Z:/SteamLibrary/steamapps/common/ProjectZomboid/projectzomboid.jar"
+            ],
+            "options": {
+                "cwd": "Z:/SteamLibrary/steamapps/common/ProjectZomboid"
+            },
+            "dependsOn": "Build local NPC engine",
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated"
+            }
+        },
+        {
+            "label": "Launch PZ Client (local non-Steam)",
+            "type": "process",
+            "command": "Z:/SteamLibrary/steamapps/common/ProjectZomboid/ProjectZomboid64.exe",
+            "args": [
+                "-nosteam"
+            ],
+            "options": {
+                "cwd": "Z:/SteamLibrary/steamapps/common/ProjectZomboid"
+            },
+            "problemMatcher": []
+        }
+    ]
+}

@@ -40,9 +40,7 @@ public final class HeadlessContent {
     private HeadlessContent() { }
 
     public static void load(Path cache, List<ModCatalog.Mod> mods, boolean simulateZombies) throws IOException {
-        if (!Files.isDirectory(Path.of("media/scripts")) || !Files.isDirectory(Path.of("media/lua"))) {
-            throw new IOException("Start content loading from the matching game runtime directory");
-        }
+        requireRuntimeDirectory();
         // The vanilla filesystem discovers local mods under its cache. Stage exactly the server's selection.
         Path contentCache = Files.createTempDirectory(cache, "content-");
         Path modRoot = Files.createDirectory(contentCache.resolve("mods"));
@@ -53,6 +51,22 @@ public final class HeadlessContent {
             copyDirectory(mod.version(), target.resolve(mod.version().getFileName()));
         }
 
+        initialize(contentCache, mods, simulateZombies);
+    }
+
+    /** The companion archive already contains the exact native mods directory. */
+    static void loadStaged(Path contentCache, List<ModCatalog.Mod> mods, boolean simulateZombies) throws IOException {
+        requireRuntimeDirectory();
+        initialize(contentCache, mods, simulateZombies);
+    }
+
+    private static void requireRuntimeDirectory() throws IOException {
+        if (!Files.isDirectory(Path.of("media/scripts")) || !Files.isDirectory(Path.of("media/lua"))) {
+            throw new IOException("Start content loading from the matching game runtime directory");
+        }
+    }
+
+    private static void initialize(Path contentCache, List<ModCatalog.Mod> mods, boolean simulateZombies) throws IOException {
         var fileSystem = ZomboidFileSystem.instance;
         fileSystem.setCacheDir(contentCache.toString());
         fileSystem.resetModCaches();

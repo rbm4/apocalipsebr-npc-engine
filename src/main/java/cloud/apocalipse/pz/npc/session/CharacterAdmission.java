@@ -83,6 +83,9 @@ final class CharacterAdmission {
                 return Progress.ADMITTED;
             }
         }
+        if (type == PacketType.PlayerTimeout && state == State.ADMITTED && packet.remaining() == Short.BYTES) {
+            LoginSession.event("CHARACTER_DEPARTED", Short.toString(packet.bb.getShort(packet.position())));
+        }
         return Progress.NONE;
     }
 

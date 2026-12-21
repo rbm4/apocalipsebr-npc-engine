@@ -9,16 +9,18 @@ import java.util.UUID;
 
 /** Companion wire codec. The mirrored source can build in either repository. */
 public final class Wire {
-    public static final int VERSION = 2;
+    public static final int VERSION = 4;
     public static final int HEARTBEAT_MS = 5_000;
     public static final int IDLE_MS = 15_000;
-    public static final int MAX_PAYLOAD = 256;
+    public static final int MAX_PAYLOAD = 1024 * 1024;
     private static final int MAGIC = 0x4e504342;
 
     private Wire() { }
 
     public enum Kind {
-        HELLO(1), WELCOME(2), REJECT(3), PING(4), PONG(5), CLOSE(6), CLOSED(7);
+        HELLO(1), WELCOME(2), REJECT(3), PING(4), PONG(5), CLOSE(6), CLOSED(7),
+        ACTOR_ACQUIRE(8), ACTOR_STATE(9), CONTENT_MANIFEST(10), CONTENT_OFFER(11),
+        CONTENT_FETCH(12), CONTENT_BYTES(13), CONTENT_READY(14), CONTENT_RESULT(15);
         private final int code;
 
         Kind(int code) { this.code = code; }
@@ -102,15 +104,15 @@ public final class Wire {
         }
     }
 
-    public record Welcome(UUID session, Build build, boolean steam, String botKey) {
+    public record Welcome(UUID session, Build build, boolean steam, boolean actorAdmission, String botKey) {
         public void write(DataOutputStream output) throws IOException {
             output.writeShort(VERSION);
             output.writeLong(session.getMostSignificantBits());
             output.writeLong(session.getLeastSignificantBits());
             build.write(output);
             output.writeByte(steam ? 1 : 0);
-            output.writeByte(0); // Content synchronization unavailable.
-            output.writeByte(1); // Configured future actor allowance.
+            output.writeByte(1); // Server-driven content synchronization.
+            output.writeByte(actorAdmission ? 1 : 0);
             output.writeShort(HEARTBEAT_MS);
             output.writeShort(IDLE_MS);
             writeToken(output, botKey);
@@ -121,13 +123,128 @@ public final class Wire {
             var session = new UUID(input.readLong(), input.readLong());
             var build = Build.read(input);
             int steam = input.readUnsignedByte();
-            if (steam > 1 || input.readUnsignedByte() != 0 || input.readUnsignedByte() != 1
+            int content = input.readUnsignedByte();
+            int actors = input.readUnsignedByte();
+            if (steam > 1 || content != 1 || actors > 1
                     || input.readUnsignedShort() != HEARTBEAT_MS || input.readUnsignedShort() != IDLE_MS) {
                 throw new IOException("Unsupported companion capabilities or limits");
             }
-            var result = new Welcome(session, build, steam == 1, readToken(input));
+            var result = new Welcome(session, build, steam == 1, actors == 1, readToken(input));
             requireEnd(input);
             return result;
+        }
+    }
+
+    public static final long MAX_ARCHIVE_BYTES = 32L * 1024 * 1024 * 1024;
+    public static final long MAX_EXTRACTED_BYTES = 64L * 1024 * 1024 * 1024;
+    public static final int MAX_ARCHIVE_ENTRIES = 1_000_000;
+
+    /** The SHA-256 identifies both the ordered mod manifest and its immutable ZIP bytes. */
+    public record ContentOffer(String digest, long size) {
+        public ContentOffer {
+            if (digest == null || !digest.matches("[0-9a-f]{64}") || size <= 0 || size > MAX_ARCHIVE_BYTES) {
+                throw new IllegalArgumentException("Invalid content offer");
+            }
+        }
+
+        public void write(DataOutputStream output) throws IOException {
+            output.writeUTF(digest);
+            output.writeLong(size);
+        }
+
+        public static ContentOffer read(DataInputStream input) throws IOException {
+            try {
+                var offer = new ContentOffer(input.readUTF(), input.readLong());
+                requireEnd(input);
+                return offer;
+            } catch (IllegalArgumentException error) {
+                throw new IOException("Invalid content offer", error);
+            }
+        }
+    }
+
+    public record Checksums(String lua, String scripts, String animations) {
+        public Checksums {
+            for (String value : new String[]{lua, scripts, animations}) {
+                if (value == null || value.isBlank() || value.length() > 256) {
+                    throw new IllegalArgumentException("Invalid native content checksum");
+                }
+            }
+        }
+
+        public void write(DataOutputStream output) throws IOException {
+            output.writeUTF(lua);
+            output.writeUTF(scripts);
+            output.writeUTF(animations);
+        }
+
+        public static Checksums read(DataInputStream input) throws IOException {
+            try {
+                var result = new Checksums(input.readUTF(), input.readUTF(), input.readUTF());
+                requireEnd(input);
+                return result;
+            } catch (IllegalArgumentException error) {
+                throw new IOException("Invalid native content checksums", error);
+            }
+        }
+    }
+
+    public enum ActorStatus {
+        WAITING_FOR_SPAWN(0), ACTIVE(1), UNAVAILABLE(2);
+        private final int code;
+        ActorStatus(int code) { this.code = code; }
+
+        static ActorStatus read(int code) throws IOException {
+            for (var status : values()) {
+                if (status.code == code) return status;
+            }
+            throw new IOException("Unknown companion actor status");
+        }
+    }
+
+    public record ActorBaseline(short onlineId, String keyId, float x, float y, float z) {
+        public ActorBaseline {
+            if (onlineId < 0 || !validToken(keyId) || !Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
+                throw new IllegalArgumentException("Invalid companion actor baseline");
+            }
+        }
+
+        public String name() { return "NPC-" + keyId; }
+    }
+
+    public record ActorState(ActorStatus status, ActorBaseline baseline) {
+        public static final ActorState WAITING = new ActorState(ActorStatus.WAITING_FOR_SPAWN, null);
+        public static final ActorState UNAVAILABLE = new ActorState(ActorStatus.UNAVAILABLE, null);
+
+        public ActorState {
+            if ((status == ActorStatus.ACTIVE) != (baseline != null)) {
+                throw new IllegalArgumentException("Companion actor status does not match its baseline");
+            }
+        }
+
+        public void write(DataOutputStream output) throws IOException {
+            output.writeByte(status.code);
+            if (baseline != null) {
+                output.writeShort(baseline.onlineId());
+                writeToken(output, baseline.keyId());
+                output.writeFloat(baseline.x());
+                output.writeFloat(baseline.y());
+                output.writeFloat(baseline.z());
+            }
+        }
+
+        public static ActorState read(DataInputStream input) throws IOException {
+            ActorStatus status = ActorStatus.read(input.readUnsignedByte());
+            try {
+                ActorBaseline baseline = status == ActorStatus.ACTIVE
+                        ? new ActorBaseline(input.readShort(), readToken(input), input.readFloat(), input.readFloat(),
+                                input.readFloat())
+                        : null;
+                requireEnd(input);
+                return new ActorState(status, baseline);
+            } catch (IllegalArgumentException invalid) {
+                throw new IOException("Invalid companion actor state", invalid);
+            }
         }
     }
 

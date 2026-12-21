@@ -36,14 +36,16 @@ import static org.junit.jupiter.api.Assertions.*;
 class CompanionServerIT {
     private static final String SEP = java.io.File.pathSeparator;
     private static final String LOOPBACK = "127.0.0.1";
-    private static final Duration SESSION = Duration.ofSeconds(25);
+    private static final Duration SESSION = Duration.ofSeconds(90);
     private static final String AUTHORIZED = "NPC_EVENT COMPANION_AUTHORIZED ";
+    private static final String ACTOR_ADMITTED = "NPC_EVENT COMPANION_ACTOR_ADMITTED ";
     private final String password = UUID.randomUUID().toString();
     private final ApiKey firstKey = newKey("fixture-one");
     private final ApiKey secondKey = newKey("fixture-two");
     private final ApiKey rotatedKey = newKey("fixture-one");
     private final ApiKey unknownKey = newKey("unregistered");
     private Path run;
+    private Path serverMods;
     private Path home;
     private Path gameJar;
     private Path botJar;
@@ -56,6 +58,18 @@ class CompanionServerIT {
     private int gamePort;
 
     @Test
+    void packagedContentSynchronizesAndValidates() throws Exception {
+        prepare();
+        try (var server = server("server", firstKey, secondKey);
+             var ingress = awaitIngress(server)) {
+            verifyContent(server);
+            verifyContentGate();
+            server.command("quit");
+            assertEquals(0, server.exit(Duration.ofSeconds(90)));
+        }
+    }
+
+    @Test
     void packagedHostNegotiatesAndReleasesOnTheOriginalPatchedServer() throws Exception {
         prepare();
         try (var server = server("server", firstKey, secondKey);
@@ -63,14 +77,16 @@ class CompanionServerIT {
             if (!steam) {
                 server.command("adduser fixtureobserver " + password);
                 server.await("User fixtureobserver created", SESSION);
+                server.command("adduser fixtureanchor " + password);
+                server.await("User fixtureanchor created", SESSION);
             }
 
             try (var host = bot("host", firstKey, "connect", 16);
                  var other = bot("other", secondKey, "connect", 18)) {
                 String admission = host.awaitEventLine(AUTHORIZED, SESSION);
                 String secondAdmission = other.awaitEventLine(AUTHORIZED, SESSION);
-                assertTrue(admission.contains("content=UNAVAILABLE actorAllowance=1 botKey=fixture-one steam=" + steam));
-                assertTrue(secondAdmission.contains("content=UNAVAILABLE actorAllowance=1 botKey=fixture-two steam=" + steam));
+                assertTrue(admission.contains("content=REQUIRED actorAllowance=1 botKey=fixture-one steam=" + steam));
+                assertTrue(secondAdmission.contains("content=REQUIRED actorAllowance=1 botKey=fixture-two steam=" + steam));
                 assertNotEquals(admission.split(" ")[2], secondAdmission.split(" ")[2]);
                 assertNotEquals(admission.split(" ")[3], secondAdmission.split(" ")[3]);
                 try (var duplicate = bot("duplicate", firstKey, "connect", 0)) {
@@ -125,26 +141,109 @@ class CompanionServerIT {
             }
 
             assertMalformed();
-            try (var host = bot("dropped", firstKey, "", 0)) {
-                host.await(AUTHORIZED, SESSION);
-            }
-            server.awaitCount("NPC_COMPANION_RELEASED ", 5, SESSION);
-            try (var host = bot("server-shutdown", firstKey, "", 0);
-                 var other = bot("other-shutdown", secondKey, "", 0)) {
-                host.await(AUTHORIZED, SESSION);
-                other.await(AUTHORIZED, SESSION);
-                server.command("quit");
-                server.awaitCount("reason=SERVER_SHUTDOWN", 2, SESSION);
-                server.await("NPC_COMPANION_STOPPED", SESSION);
-                assertEquals(1, host.exit(SESSION));
-                assertEquals(1, other.exit(SESSION));
-                assertEquals(0, server.exit(Duration.ofSeconds(90)));
+            // Exercise player-relative spawning in P and the explicit server-owned spawn in S.
+            try (var anchor = steam ? null : ordinaryBot("spawn-observer", "join", 300, "fixtureanchor")) {
+                if (anchor != null) anchor.await("NPC_EVENT CHARACTER_ADMITTED ", SESSION);
+                verifyActors(server);
+                String droppedSession;
+                try (var host = bot("dropped", firstKey, "", 0)) {
+                    droppedSession = host.awaitEventLine(AUTHORIZED, SESSION).split(" ")[2];
+                    host.await(ACTOR_ADMITTED, SESSION);
+                }
+                server.await("NPC_COMPANION_RELEASED session=" + droppedSession, SESSION);
+                server.await("NPC_COMPANION_ACTOR_RELEASED keyId=fixture-one session=" + droppedSession, SESSION);
+                try (var host = bot("server-shutdown", firstKey, "", 0);
+                     var other = bot("other-shutdown", secondKey, "", 0)) {
+                    host.await(ACTOR_ADMITTED, SESSION);
+                    other.await(ACTOR_ADMITTED, SESSION);
+                    server.command("quit");
+                    server.awaitCount("reason=SERVER_SHUTDOWN", 2, SESSION);
+                    server.await("NPC_COMPANION_STOPPED", SESSION);
+                    assertEquals(1, host.exit(SESSION));
+                    assertEquals(1, other.exit(SESSION));
+                    assertEquals(0, server.exit(Duration.ofSeconds(90)));
+                }
             }
             try (var probe = new Socket()) {
                 assertThrows(IOException.class, () -> probe.connect(new InetSocketAddress(LOOPBACK, backendPort), 1_000));
             }
         }
         if (!steam) verifyKeyRotation();
+    }
+
+    private void verifyContent(Child server) throws Exception {
+        try (var cold = bot("content-cold", firstKey, "validate-content", 0)) {
+            cold.await("NPC_EVENT CONTENT_DOWNLOADED ", SESSION);
+            cold.await("NPC_EVENT CONTENT_RESOLVED 2", SESSION);
+            cold.await("NPC_FIXTURE_SHARED_ITEM_LOADED", SESSION);
+            cold.await("NPC_EVENT MODS_LOADED 2", SESSION);
+            cold.await("NPC_EVENT CONTENT_VALIDATED ", SESSION);
+            assertEquals(0, cold.exit(SESSION));
+            assertFalse(cold.has(ACTOR_ADMITTED));
+        }
+        try (var warm = bot("content-warm", firstKey, "validate-content", 0)) {
+            warm.await("NPC_EVENT CONTENT_CACHE_HIT ", SESSION);
+            warm.await("NPC_EVENT CONTENT_VALIDATED ", SESSION);
+            assertEquals(0, warm.exit(SESSION));
+            assertFalse(warm.has("NPC_EVENT CONTENT_DOWNLOADED "));
+        }
+        server.awaitCount("NPC_COMPANION_CONTENT_VALIDATED ", 2, SESSION);
+    }
+
+    private void verifyContentGate() throws Exception {
+        try (var peer = socket()) {
+            long generation = negotiate(peer);
+            Wire.send(new DataOutputStream(peer.getOutputStream()), Wire.Kind.ACTOR_ACQUIRE, generation, 2);
+            assertEquals(-1, peer.getInputStream().read());
+        }
+        try (var peer = socket()) {
+            long generation = negotiate(peer);
+            var input = new DataInputStream(peer.getInputStream());
+            var output = new DataOutputStream(peer.getOutputStream());
+            Wire.send(output, Wire.Kind.CONTENT_MANIFEST, generation, 2);
+            var frame = Wire.readHeader(input);
+            assertTrue(frame.matches(Wire.Kind.CONTENT_OFFER, generation, 2));
+            var payload = Wire.payload(input, frame);
+            assertEquals(1, payload.readUnsignedByte());
+            var offer = Wire.ContentOffer.read(payload);
+            var bytes = new ByteArrayOutputStream();
+            var proof = new DataOutputStream(bytes);
+            proof.writeUTF(offer.digest());
+            new Wire.Checksums("bad-lua", "bad-scripts", "bad-animations").write(proof);
+            Wire.send(output, Wire.Kind.CONTENT_READY, generation, 3, bytes.toByteArray());
+            frame = Wire.readHeader(input);
+            assertTrue(frame.matches(Wire.Kind.CONTENT_RESULT, generation, 3));
+            var result = Wire.payload(input, frame);
+            assertEquals(0, result.readUnsignedByte());
+            Wire.requireEnd(result);
+            assertEquals(-1, input.read());
+        }
+    }
+
+    private void verifyActors(Child server) throws Exception {
+        try (var first = bot("first-actor", firstKey, "engine", 45);
+             var second = bot("second-actor", secondKey, "engine", 50)) {
+            first.await("NPC_EVENT CONTENT_VALIDATED ", SESSION);
+            second.await("NPC_EVENT CONTENT_VALIDATED ", SESSION);
+            int firstId = Integer.parseInt(first.awaitEventLine(ACTOR_ADMITTED, SESSION).split(" ")[2]);
+            int secondId = Integer.parseInt(second.awaitEventLine(ACTOR_ADMITTED, SESSION).split(" ")[2]);
+            assertNotEquals(firstId, secondId);
+            assertTrue(firstId >= 768 && firstId <= 1023);
+            assertTrue(secondId >= 768 && secondId <= 1023);
+            if (!steam) {
+                // Join after the bodies already exist. The normal client must receive a late announcement.
+                try (var observer = ordinaryBot("actor-observer", "join", 65)) {
+                    observer.await("NPC_EVENT CHARACTER_ADMITTED ", SESSION);
+                    observer.await("NPC_EVENT CHARACTER_OBSERVED " + firstId + "\n", SESSION);
+                    observer.await("NPC_EVENT CHARACTER_OBSERVED " + secondId + "\n", SESSION);
+                    observer.await("NPC_EVENT CHARACTER_DEPARTED " + firstId + "\n", SESSION);
+                    observer.await("NPC_EVENT CHARACTER_DEPARTED " + secondId + "\n", SESSION);
+                }
+            }
+            assertEquals(0, first.exit(SESSION));
+            assertEquals(0, second.exit(SESSION));
+            server.awaitCount("NPC_COMPANION_ACTOR_RELEASED ", 2, SESSION);
+        }
     }
 
     private CompanionTestIngress awaitIngress(Child server) throws Exception {
@@ -232,6 +331,15 @@ class CompanionServerIT {
     private Child server(String name, ApiKey primary, ApiKey secondary) throws Exception {
         var cache = Files.createDirectory(run.resolve(name + "-cache"));
         var settings = Files.createDirectory(cache.resolve("Server"));
+        serverMods = cache.resolve("mods");
+        VanillaServerIT.stageMod(serverMods, "0.25");
+        var dependent = Files.createDirectories(serverMods.resolve("dependent/common"));
+        Files.createDirectories(dependent.resolve("media/AnimSets"));
+        Files.createDirectories(dependent.resolve("media/actiongroups"));
+        byte[] multiBlock = new byte[Wire.MAX_PAYLOAD + 4096];
+        new java.util.Random(42).nextBytes(multiBlock);
+        Files.write(dependent.resolve("fixture-content.bin"), multiBlock);
+        Files.writeString(dependent.resolve("mod.info"), "name=NPC dependent fixture\nid=npc-dependent-mod\nrequire=" + VanillaServerIT.REQUIRED_MOD + "\n");
         int port;
         int udp;
         try (var first = new DatagramSocket(0, InetAddress.getByName(LOOPBACK));
@@ -240,23 +348,29 @@ class CompanionServerIT {
             udp = second.getLocalPort();
         }
         gamePort = port;
+        // The ordinary observer uses join without movement updates. Keep player anti-cheat logging
+        // active while allowing the observer to remain connected through repeated content loads.
         Files.writeString(settings.resolve("npc-bridge-fixture.ini"), """
                 Public=false
                 UPnP=false
                 Open=false
-                Mods=
+                Mods=npc-dependent-mod
                 WorkshopItems=
                 SteamVAC=false
+                AntiCheatPlayer=3
                 Map=Muldraugh, KY
+                SpawnPoint=11417,6877,0
                 MaxPlayers=4
                 RCONPort=0
                 DefaultPort=%d
                 UDPPort=%d
                 """.formatted(port, udp));
         var command = javaCommand("2g");
+        if (steam) command.add("-Dapocbr.npcCompanion.spawn=11417,6877,0");
         command.addAll(List.of("-Dzomboid.steam=" + (steam ? 1 : 0),
                 "-javaagent:" + agentJar, "-Dpz.server.gui.textures=false",
-                "-Dapocbr.postgres.enabled=false", "-Dapocbr.lua.enabled=false", "-Dapocbr.npc.enabled=false",
+                "-Dapocbr.postgres.enabled=false", "-Dapocbr.lua.enabled=false", "-Dapocbr.npc.enabled=true",
+                "-Dapocbr.npc.persistence.enabled=false",
                 "-Dapocbr.telemetry.endpoint=http://127.0.0.1:1", "-Dapocbr.bridge.enabled=false",
                 "-Dapocbr.steamPeer.enabled=false",
                 "-Dapocbr.npcCompanion.port=0", "-cp", gameJar.toString(), "zombie.network.GameServer",
@@ -267,11 +381,20 @@ class CompanionServerIT {
     }
 
     private Child ordinaryBot() throws Exception {
+        return ordinaryBot("ordinary", "connect", 0);
+    }
+
+    private Child ordinaryBot(String name, String action, int hold) throws Exception {
+        return ordinaryBot(name, action, hold, "fixtureobserver");
+    }
+
+    private Child ordinaryBot(String name, String action, int hold, String username) throws Exception {
         var command = javaCommand("512m");
-        command.addAll(List.of("-Dzomboid.steam=0", "-cp", botJar + SEP + gameJar, "cloud.apocalipse.pz.npc.Main", "connect"));
-        return child("ordinary", command, Map.of("NPC_HOST", LOOPBACK, "NPC_PORT", Integer.toString(gamePort),
-                "NPC_USERNAME", "fixtureobserver", "NPC_PASSWORD", password,
-                "NPC_CACHE_DIR", run.resolve("ordinary-cache").toString(), "NPC_TIMEOUT_SECONDS", "12"));
+        command.addAll(List.of("-Dzomboid.steam=0", "-cp", botJar + SEP + gameJar, "cloud.apocalipse.pz.npc.Main", action));
+        return child(name, command, Map.of("NPC_HOST", LOOPBACK, "NPC_PORT", Integer.toString(gamePort),
+                "NPC_USERNAME", username, "NPC_PASSWORD", password,
+                "NPC_CACHE_DIR", run.resolve(name + "-cache").toString(),
+                "NPC_TIMEOUT_SECONDS", "15", "NPC_HOLD_SECONDS", Integer.toString(hold), "NPC_MOD_ROOTS", serverMods.toString()));
     }
 
     private Child bot(String name, ApiKey key, String action, int hold) throws Exception {
@@ -279,13 +402,13 @@ class CompanionServerIT {
     }
 
     private Child bot(String name, ApiKey key, String action, int hold, String hostname) throws Exception {
-        var command = javaCommand("256m");
+        var command = javaCommand("1g");
         command.addAll(List.of("-Djavax.net.ssl.trustStore=" + store("client-trust"),
                 "-Djavax.net.ssl.trustStorePassword=" + password, "-cp", botJar + SEP + gameJar, "cloud.apocalipse.pz.npc.Main"));
         if (!action.isEmpty()) command.add(action);
         return child(name, command, Map.of("NPC_TRANSPORT", "companion", "NPC_HOST", hostname,
                 "NPC_PORT", Integer.toString(bridgePort), "NPC_HOLD_SECONDS", Integer.toString(hold),
-                "NPC_COMPANION_API_KEY", credential(key)));
+                "NPC_COMPANION_API_KEY", credential(key), "NPC_CACHE_DIR", run.resolve("companion-content-cache").toString()));
     }
 
     private ArrayList<String> javaCommand(String heap) {

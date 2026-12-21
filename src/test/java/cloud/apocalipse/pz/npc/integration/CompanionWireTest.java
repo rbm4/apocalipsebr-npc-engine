@@ -18,7 +18,7 @@ class CompanionWireTest {
     private static final Wire.ApiKey EXAMPLE_KEY = new Wire.ApiKey("example", "A".repeat(43));
 
     static byte[] goldenHello() throws IOException {
-        try (var input = CompanionWireTest.class.getResourceAsStream("/companion/hello-v2.hex")) {
+        try (var input = CompanionWireTest.class.getResourceAsStream("/companion/hello-v4.hex")) {
             assertNotNull(input);
             return HexFormat.of().parseHex(new String(input.readAllBytes(), StandardCharsets.US_ASCII)
                     .replaceAll("\\s", ""));
@@ -26,7 +26,7 @@ class CompanionWireTest {
     }
 
     @Test void helloMatchesGoldenBytesAndRoundTrips() throws Exception {
-        var hello = new Wire.Hello(2, 2, REFERENCE, EXAMPLE_KEY);
+        var hello = new Wire.Hello(Wire.VERSION, Wire.VERSION, REFERENCE, EXAMPLE_KEY);
         var payload = new ByteArrayOutputStream();
         hello.write(new DataOutputStream(payload));
         var frameBytes = new ByteArrayOutputStream();

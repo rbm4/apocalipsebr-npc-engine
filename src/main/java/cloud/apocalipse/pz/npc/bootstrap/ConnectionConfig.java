@@ -24,12 +24,15 @@ public record ConnectionConfig(String host, int port, int localPort, String user
         }
     }
 
-    public record Companion(String host, int port, ApiKey apiKey, Duration timeout, Duration hold) {
+    public record Companion(String host, int port, ApiKey apiKey, Duration timeout, Duration hold, Path cache, Duration contentTimeout) {
         public static Companion fromEnvironment(Map<String, String> env) {
             return new Companion(required(env, "NPC_HOST"), number(env, "NPC_PORT", 16271, 1, 65535),
                     ApiKey.parse(required(env, "NPC_COMPANION_API_KEY")),
                     Duration.ofSeconds(number(env, "NPC_TIMEOUT_SECONDS", 10, 1, 300)),
-                    Duration.ofSeconds(number(env, "NPC_HOLD_SECONDS", 0, 0, 300)));
+                    Duration.ofSeconds(number(env, "NPC_HOLD_SECONDS", 0, 0, 300)),
+                    (env.containsKey("NPC_CACHE_DIR") ? Path.of(required(env, "NPC_CACHE_DIR"))
+                            : Path.of(System.getProperty("user.home"), ".apocbr-npc-engine")).toAbsolutePath(),
+                    Duration.ofSeconds(number(env, "NPC_CONTENT_TIMEOUT_SECONDS", 3600, 30, 86400)));
         }
     }
 

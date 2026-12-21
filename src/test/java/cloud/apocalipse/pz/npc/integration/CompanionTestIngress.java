@@ -3,25 +3,26 @@ package cloud.apocalipse.pz.npc.integration;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.ServerSocket;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 
 /** Test-only TLS termination with a loopback upstream, matching the production ingress contract. */
 final class CompanionTestIngress implements AutoCloseable {
-    private final SSLServerSocket listener;
+    private final ServerSocket listener;
+    private final SSLContext tls;
     private final InetSocketAddress upstream;
     private final Set<Socket> peers = ConcurrentHashMap.newKeySet();
     private final Thread acceptor;
 
     CompanionTestIngress(SSLContext tls, int upstreamPort) throws IOException {
         upstream = new InetSocketAddress("127.0.0.1", upstreamPort);
-        listener = (SSLServerSocket) tls.getServerSocketFactory().createServerSocket();
-        listener.setEnabledProtocols(new String[]{"TLSv1.3"});
+        this.tls = tls;
+        listener = new ServerSocket();
         listener.bind(new InetSocketAddress("127.0.0.1", 0));
-        acceptor = Thread.startVirtualThread(this::accept);
+        acceptor = Thread.ofPlatform().daemon().name("fixture-ingress-accept").start(this::accept);
     }
 
     int port() { return listener.getLocalPort(); }
@@ -29,29 +30,32 @@ final class CompanionTestIngress implements AutoCloseable {
     private void accept() {
         while (!listener.isClosed()) {
             try {
-                var client = (SSLSocket) listener.accept();
-                peers.add(client);
-                Thread.startVirtualThread(() -> proxy(client));
+                var raw = listener.accept();
+                peers.add(raw);
+                Thread.ofPlatform().daemon().name("fixture-ingress-peer").start(() -> proxy(raw));
             } catch (IOException failure) {
                 if (!listener.isClosed()) throw new java.io.UncheckedIOException(failure);
             }
         }
     }
 
-    private void proxy(SSLSocket client) {
+    private void proxy(Socket raw) {
         var backend = new Socket();
         peers.add(backend);
-        try (client; backend) {
+        try (raw; backend; var client = (SSLSocket) tls.getSocketFactory().createSocket(raw,
+                "127.0.0.1", raw.getPort(), false)) {
+            client.setUseClientMode(false);
+            client.setEnabledProtocols(new String[]{"TLSv1.3"});
             client.setSoTimeout(25_000);
             client.startHandshake();
             backend.connect(upstream, 5_000);
             backend.setSoTimeout(25_000);
-            Thread.startVirtualThread(() -> forwardRequests(client, backend));
+            Thread.ofPlatform().daemon().name("fixture-ingress-request").start(() -> forwardRequests(client, backend));
             backend.getInputStream().transferTo(client.getOutputStream());
         } catch (IOException disconnected) {
             // Authentication rejection and peer shutdown are part of the fixture.
         } finally {
-            peers.remove(client);
+            peers.remove(raw);
             peers.remove(backend);
         }
     }

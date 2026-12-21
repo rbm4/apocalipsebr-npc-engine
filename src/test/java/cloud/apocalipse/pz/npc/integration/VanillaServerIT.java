@@ -28,7 +28,7 @@ class VanillaServerIT {
     private static final Duration COEXIST_BOOT = Duration.ofSeconds(100);
     private static final String ACCOUNT = "npcfixture";
     private static final String OBSERVER = "npcobserver";
-    private static final String REQUIRED_MOD = "npc-fixture-mod";
+    static final String REQUIRED_MOD = "npc-fixture-mod";
     private final String password = UUID.randomUUID().toString();
     private final String wrongPassword = UUID.randomUUID().toString();
     private final String adminPassword = UUID.randomUUID().toString();
@@ -416,7 +416,7 @@ class VanillaServerIT {
         return new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
     }
 
-    private static void stageMod(Path root, String weight) throws IOException {
+    static void stageMod(Path root, String weight) throws IOException {
         Path common = Files.createDirectories(root.resolve("fixture/common"));
         Path mod = Files.createDirectories(root.resolve("fixture/42"));
         Files.writeString(mod.resolve("mod.info"), "name=NPC integration fixture\nid=" + REQUIRED_MOD + "\n");

@@ -34,6 +34,37 @@ class VanillaServerIT {
     private final String adminPassword = UUID.randomUUID().toString();
 
     @Test
+    void opensCrossesAndClosesDoorInLivingSession() throws Exception {
+        try (var fixture = startFixture(false, "11417,6877,0");
+             var bot = fixture.runBot("engine", "autonomous-door", fixture.port, password, 55)) {
+            bot.await("NPC_EVENT ENGINE_READY", COEXIST_BOOT);
+            String opened = bot.awaitEventLine("NPC_EVENT ACTION_SUCCEEDED 1 open ", SESSION);
+            String location = opened.substring("NPC_EVENT ACTION_SUCCEEDED 1 open ".length());
+            bot.await("NPC_EVENT DOOR_SYNCED " + location + " true", SESSION);
+            bot.await("NPC_EVENT ACTION_SUCCEEDED 2 close " + location, SESSION);
+            bot.await("NPC_EVENT DOOR_SYNCED " + location + " false", SESSION);
+            bot.await("NPC_EVENT ENGINE_DOOR_SEQUENCE_COMPLETE " + location, SESSION);
+            assertEquals(0, bot.exit(Duration.ofSeconds(65)));
+        }
+    }
+
+    @Test
+    void defaultEngineContinuesZombieSimulationAfterDoorWorkflow() throws Exception {
+        try (var fixture = startFixture(true, "11417,6877,0", false, true);
+             var bot = fixture.runBot("", "default-engine", fixture.port, password, 0,
+                     fixture.run.resolve("server-cache/mods"))) {
+            bot.await("NPC_EVENT ENGINE_DOOR_SEQUENCE_COMPLETE ", COEXIST_BOOT);
+            String id = fixture.spawnZombie();
+            bot.await("NPC_EVENT ZOMBIE_ASSIGNED " + id + "\n", SESSION);
+            bot.await("NPC_EVENT ZOMBIE_SIMULATED " + id + " ", SESSION);
+            bot.await("NPC_EVENT ZOMBIE_MOVED " + id + " ", SESSION);
+            fixture.server.command("kickuser " + ACCOUNT + " -r fixture");
+            bot.await("NPC_EVENT ZOMBIE_DROPPED " + id + "\n", SESSION);
+            assertNotEquals(0, bot.exit(SESSION));
+        }
+    }
+
+    @Test
     void simulatesDelegatedZombie() throws Exception {
         try (var fixture = startFixture(true, "11417,6877,0", false, true);
              var bot = fixture.runBot("coexist", "zombie-owner", fixture.port, password, 95,
@@ -463,7 +494,8 @@ class VanillaServerIT {
         private Child runBotAs(String action, String scenario, int destination, String username, String accountPassword,
                 int hold, Map<String, String> overrides, Path... modRoots) throws IOException {
             var command = javaCommand("connect".equals(action) ? "512m" : "2g");
-            command.addAll(List.of("-cp", artifact + SEP + gameJar, "cloud.apocalipse.pz.npc.Main", action));
+            command.addAll(List.of("-cp", artifact + SEP + gameJar, "cloud.apocalipse.pz.npc.Main"));
+            if (!action.isEmpty()) command.add(action);
             var settings = new java.util.HashMap<>(Map.of("NPC_HOST", "127.0.0.1", "NPC_PORT", "" + destination,
                     "NPC_USERNAME", username, "NPC_PASSWORD", accountPassword,
                     "NPC_CACHE_DIR", run.resolve(scenario + "-cache").toString(),

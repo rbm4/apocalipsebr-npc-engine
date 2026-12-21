@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +41,8 @@ public final class WorldStream implements AutoCloseable {
     private final boolean fullWindow;
     private final Map<Position, Transfer> window = new LinkedHashMap<>();
     private final List<Deferred> deferred = new ArrayList<>();
+    private final Map<IsoDoor, DoorUpdate> doorUpdates = new IdentityHashMap<>();
+    private long doorRevision;
     private int nextId;
     private boolean ready;
 
@@ -75,6 +78,7 @@ public final class WorldStream implements AutoCloseable {
     }
 
     public void reloadCenter() throws IOException {
+        doorUpdates.clear();
         unload(window.get(center).chunk);
         if (cell.getChunk(center.x(), center.y()) != null) {
             throw new IOException("Native cell retained the unloaded center chunk");
@@ -319,8 +323,16 @@ public final class WorldStream implements AutoCloseable {
             defer(PacketType.ChunkObjectStateResponse, packet, start);
         } else if (transfer.chunk != null) {
             transfer.chunk.loadObjectState(ChunkObjectBaseline.read(packet.bb, transfer.liveDoors));
+            transfer.objectBaseline = true;
             LoginSession.event("CHUNK_OBJECT_STATE", x + " " + y);
         }
+    }
+
+    public record DoorUpdate(long revision, boolean open, short actorId) { }
+    public DoorUpdate doorUpdate(IsoDoor door) { return doorUpdates.get(door); }
+    public boolean hasObjectBaseline(IsoDoor door) {
+        var transfer = window.get(Position.atTile((int)door.getX(), (int)door.getY()));
+        return transfer != null && transfer.objectBaseline;
     }
 
     private void objectDelta(ByteBufferReader packet) throws IOException {
@@ -346,9 +358,11 @@ public final class WorldStream implements AutoCloseable {
         }
         if (square.getObjects().get(index) instanceof IsoDoor door && IsoObject.factoryGetClassID(door.getObjectName()) == classId) {
             boolean before = door.isOpen();
+            short actorId = packet.bb.getShort(packet.position() + 9);
             door.syncIsoObject(true, state, null, packet);
             short localSquare = (short) (Math.floorMod(x, WIDTH) + Math.floorMod(y, WIDTH) * WIDTH + z * WIDTH * WIDTH);
             transfer.liveDoors.add(ChunkObjectBaseline.slot(localSquare, index));
+            doorUpdates.put(door, new DoorUpdate(++doorRevision, door.isOpen(), actorId));
             if (before != door.isOpen()) {
                 LoginSession.event("DOOR_SYNCED", x + " " + y + " " + z + " " + index + " " + door.isOpen());
             }
@@ -373,6 +387,7 @@ public final class WorldStream implements AutoCloseable {
                 }
             }
             deferred.clear();
+            doorUpdates.clear();
             window.clear();
         } finally {
             WorldReuserThread.instance.stop();
@@ -405,6 +420,7 @@ public final class WorldStream implements AutoCloseable {
         private final ChunkTransfer wire = new ChunkTransfer();
         private final Set<Integer> liveDoors = new HashSet<>();
         private boolean missing;
+        private boolean objectBaseline;
         private IsoChunk chunk;
 
         private Transfer(Position position) { this.position = position; }

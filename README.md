@@ -20,6 +20,18 @@ Pass roots whose immediate subdirectories are individual mods. The command uses 
 
 Set `NPC_HOST`, `NPC_USERNAME`, `NPC_PASSWORD`, and `NPC_CACHE_DIR` for a non-Steam server and an ordinary account. Optional variables are `NPC_PORT` (default 16261), `NPC_LOCAL_PORT` (OS-selected by default), `NPC_SERVER_PASSWORD`, `NPC_MOD_ROOTS` (platform path-list separator), `NPC_TIMEOUT_SECONDS` (25), and `NPC_HOLD_SECONDS` (0). Account and server passwords are read from the child environment.
 
+### Autonomous engine
+
+Start the application with no command arguments (or explicitly with `engine`). It logs in using the configured ordinary account, restores the character, streams the 13×13 spawn window and runs the local simulation and autonomous workflow on the same session thread. The initial workflow finds a nearby streamed ordinary door, approaches it, opens it with the native timed-action queue, crosses the opening, and closes it. Results are published only after the server confirms the door state. The connection and delegated zombie simulation continue after the workflow ends.
+
+A zero or unset `NPC_HOLD_SECONDS` keeps the engine running until shutdown, death or connection loss. A positive value bounds the session for fixture runs. Start one process with a distinct account and cache per bot. The current engine covers the streamed spawn window and one autonomous door sequence per admission. A failed or unconfirmed action ends that workflow, with the simulation still running.
+
+### Interactive shell
+
+The `shell` command asks once for the ordinary account username and password (masked when launched in a terminal), then accepts `connect`, `validate-content`, `join`, `stream-world`, `walk [x,y]`, `coexist`, or `engine`. Use `help` to list commands and `exit` to quit. Server address, server password, cache directory, timeout, hold duration, and optional mod roots come from the `NPC_*` environment. Each command runs as a separate JVM process with an isolated native game session. The shell waits for that process to finish before accepting the next command. For an engine test in the shell, an unset hold duration defaults to 60 seconds.
+
+In VS Code, launch **NPC Engine: Interactive Shell** from `.vscode/launch.json`. It uses the repository's Windows game-install default (or `/opt/pzserver` on Linux) and targets `127.0.0.1:16261` by default; change `NPC_HOST` and, if needed, the game path/native-library options to match your server and installation. The integrated terminal is required for the credential prompts.
+
 On Linux, set `PZ_HOME`, `PZ_GAME_JAR`, and `BOT_JAR` to absolute paths. Launch from the game runtime directory with the matching Linux libraries.
 
 ```sh
@@ -27,19 +39,22 @@ cd "$PZ_HOME"
 export LD_LIBRARY_PATH="$PZ_HOME:$PZ_HOME/linux64:$PZ_HOME/java"
 java --enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED \
   -Djava.awt.headless=true -Dzomboid.steam=0 "-Djava.library.path=$LD_LIBRARY_PATH" \
-  -cp "$BOT_JAR:$PZ_GAME_JAR" cloud.apocalipse.pz.npc.Main connect
+  -cp "$BOT_JAR:$PZ_GAME_JAR" cloud.apocalipse.pz.npc.Main
 ```
 
-On Windows use `;` between classpath entries and point `java.library.path` at the Windows game directory. Choose the last argument for the desired milestone.
+On Windows use `;` between classpath entries and point `java.library.path` at the Windows game directory. Append a command argument to exercise an individual milestone.
 
 | Command | Completion |
 | --- | --- |
+| `engine` (default) | Persistent admitted simulation with the autonomous door workflow. |
 | `connect` | Account admission and login-queue grant, with discovery of required local mod IDs. |
 | `validate-content` | Native script registry and shared Lua load, then the server confirms matching Lua, script, and animation checksums. |
 | `join` | Content validation followed by admission of the primary character. The client loads an existing live profile or creates a default unemployed character if the slot is empty or the previous character died. The server chooses its spawn and assigns the online player ID. |
 | `stream-world` | Character admission followed by a 3×3 chunk window centered on the server-assigned spawn. The bot assembles and validates server chunks, then integrates native squares and objects into an `IsoCell`. |
 | `walk` | Stream the spawn window, restore the admitted native player, and walk to the tile specified by `NPC_WALK_TARGET=x,y`. |
 | `coexist` | Stream the spawn window, restore the admitted player, and run native simulation for zombies delegated to this connection. |
+
+The individual milestone commands log in as the configured account and run their bounded scenarios. `walk` accepts an optional destination in `x,y` form; otherwise it uses `NPC_WALK_TARGET`.
 
 The content runtime stages the selected local mods in a fresh directory under `NPC_CACHE_DIR`. It runs shared Lua and includes the client and server Lua files in the native checksum. Client UI Lua and server Lua execution stay outside the headless runtime. A character admission result is available as `NPC_EVENT CHARACTER_ADMITTED <online-id>`.
 

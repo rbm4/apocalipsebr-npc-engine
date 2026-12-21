@@ -34,7 +34,8 @@ final class WalkingSession implements AutoCloseable {
     private static final int[][] DIRECTIONS = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
     private final IsoCell cell;
     private final IsoPlayer actor;
-    private final PathTarget target;
+    private PathTarget target;
+    private String outcome;
     private final PlayerPacket update = new PlayerPacket();
     private final ArrayDeque<Tile> route = new ArrayDeque<>();
     private Tile from;
@@ -80,6 +81,41 @@ final class WalkingSession implements AutoCloseable {
     }
 
     boolean finished() { return finished; }
+    boolean moving() { return target != null && !finished; }
+    boolean arrived() { return "WALK_ARRIVED".equals(outcome); }
+
+    boolean canReach(PathTarget destination) {
+        from = tile(actor.getX(), actor.getY());
+        Tile tile = new Tile(destination.x(), destination.y());
+        if (from.equals(tile)) return true;
+        plan(tile, false);
+        boolean found = !route.isEmpty();
+        route.clear();
+        return found;
+    }
+
+    boolean canStepTo(PathTarget destination) {
+        var current = tile(actor.getX(), actor.getY());
+        var next = new Tile(destination.x(), destination.y());
+        return Math.abs(current.x() - next.x()) + Math.abs(current.y() - next.y()) == 1 && canCross(current, next);
+    }
+
+    void start(PathTarget destination) {
+        if (moving()) throw new IllegalStateException("A route is already active");
+        from = tile(actor.getX(), actor.getY());
+        route.clear();
+        target = destination;
+        finished = false;
+        outcome = null;
+        LoginSession.event("WALK_STARTED", coordinates());
+    }
+
+    void cancel() {
+        route.clear();
+        target = null;
+        finished = true;
+        actor.setMoving(false);
+    }
 
     IsoPlayer actor() { return actor; }
 
@@ -89,7 +125,7 @@ final class WalkingSession implements AutoCloseable {
 
     void tick(RakNetTransport transport) throws IOException {
         long now = System.nanoTime();
-        if (finished || now < nextTick) {
+        if (!moving() || now < nextTick) {
             return;
         }
         nextTick = now + TICK;
@@ -99,7 +135,7 @@ final class WalkingSession implements AutoCloseable {
                 finish(transport, "WALK_ARRIVED");
                 return;
             }
-            plan(destination);
+            plan(destination, true);
             if (route.isEmpty()) {
                 finish(transport, "WALK_BLOCKED");
                 return;
@@ -131,7 +167,7 @@ final class WalkingSession implements AutoCloseable {
         }
     }
 
-    private void plan(Tile destination) {
+    private void plan(Tile destination, boolean publish) {
         if (!walkable(square(destination))) {
             return;
         }
@@ -146,7 +182,7 @@ final class WalkingSession implements AutoCloseable {
                     route.addFirst(current);
                     current = parent.get(current);
                 }
-                LoginSession.event("WALK_ROUTE", Integer.toString(route.size()));
+                if (publish) LoginSession.event("WALK_ROUTE", Integer.toString(route.size()));
                 return;
             }
             for (int[] direction : DIRECTIONS) {
@@ -227,6 +263,7 @@ final class WalkingSession implements AutoCloseable {
     private void finish(RakNetTransport transport, String outcome) throws IOException {
         route.clear();
         finished = true;
+        this.outcome = outcome;
         sendPosition(transport, false, 0);
         LoginSession.event(outcome, coordinates());
     }

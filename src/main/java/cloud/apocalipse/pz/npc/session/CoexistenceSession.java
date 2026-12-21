@@ -112,7 +112,7 @@ final class CoexistenceSession implements AutoCloseable {
             sendZombieState(transport, now);
             nextZombieSend = now + ZOMBIE_SEND;
         }
-        if (now >= nextPlayerSend) {
+        if (!player.moving() && now >= nextPlayerSend) {
             player.publishStationary(transport);
             nextPlayerSend = now + PLAYER_SEND;
         }
@@ -167,7 +167,7 @@ final class CoexistenceSession implements AutoCloseable {
     void receive(PacketType type, ByteBufferReader payload) throws IOException {
         switch (type) {
             case ZombieList -> receiveAuthority(payload);
-            case ZombieSynchronizationReliable, ZombieSynchronizationUnreliable, ZombieControl,
+            case NetTimedAction, GeneralAction, ZombieSynchronizationReliable, ZombieSynchronizationUnreliable, ZombieControl,
                  ZombieDeleteOnClient, ZombieDeath, ZombieHitPlayer, PlayerUpdateReliable, PlayerUpdateUnreliable,
                  PlayerTimeout, IsoRegionServerPacket -> receiveNative(type, payload);
             case ConnectedPlayer -> {

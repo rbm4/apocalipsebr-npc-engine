@@ -1,0 +1,31 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "java",
+            "name": "NPC Engine: Interactive Shell",
+            "request": "launch",
+            "mainClass": "cloud.apocalipse.pz.npc.Main",
+            "args": "shell",
+            "console": "integratedTerminal",
+            "cwd": "Z:\\SteamLibrary\\steamapps\\common\\ProjectZomboid",
+            "vmArgs": "--enable-native-access=ALL-UNNAMED -Djava.awt.headless=true -Dzomboid.steam=0 -Djava.library.path=\"Z:\\SteamLibrary\\steamapps\\common\\ProjectZomboid\"",
+            "env": {
+                "NPC_HOST": "127.0.0.1",
+                "NPC_PORT": "16261",
+                "NPC_CACHE_DIR": "${workspaceFolder}\\target\\npc-cache",
+                "NPC_TIMEOUT_SECONDS": "25",
+                "NPC_HOLD_SECONDS": "60",
+                "NPC_SERVER_PASSWORD": "",
+                "NPC_MOD_ROOTS": ""
+            },
+            "linux": {
+                "cwd": "/opt/pzserver",
+                "vmArgs": "--enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED -Djava.awt.headless=true -Dzomboid.steam=0 -Djava.library.path=/opt/pzserver:/opt/pzserver/linux64:/opt/pzserver/java",
+                "env": {
+                    "NPC_CACHE_DIR": "${workspaceFolder}/target/npc-cache"
+                }
+            }
+        }
+    ]
+}

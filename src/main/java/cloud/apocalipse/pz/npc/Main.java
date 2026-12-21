@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -19,13 +20,23 @@ public final class Main {
 
     public static void main(String[] args) {
         try {
-            if (args.length == 0 || "--help".equals(args[0])) {
-                System.out.println("Usage: build-info | check-content <mod-id[,mod-id...]> <mods-root>... | connect | validate-content | join | stream-world | walk | coexist");
+            if (args.length == 0) args = new String[] {"engine"};
+            if ("--help".equals(args[0])) {
+                System.out.println("Usage: engine (default) | build-info | check-content <mod-id[,mod-id...]> <mods-root>... | shell | connect | validate-content | join | stream-world | walk | coexist");
                 return;
             }
             GameBuild build = GameBuild.verify();
             switch (args[0]) {
                 case "build-info" -> System.out.println(build);
+                case "shell" -> {
+                    try {
+                        InteractiveShell.run();
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        System.err.println("Shell interrupted.");
+                        System.exit(1);
+                    }
+                }
                 case "check-content" -> {
                     if (args.length < 3) {
                         throw new IllegalArgumentException("check-content requires mod IDs and at least one mods root");
@@ -36,18 +47,19 @@ public final class Main {
                     System.out.println("Resolved mods " + mods.stream().map(ModCatalog.Mod::id).toList());
                     System.out.println("Parsed definitions " + definitions.keySet().stream().sorted().toList());
                 }
-                case "connect", "validate-content", "join", "stream-world", "walk", "coexist" -> {
+                case "connect", "validate-content", "join", "stream-world", "walk", "coexist", "engine" -> {
                     var goal = switch (args[0]) {
                         case "join" -> LoginSession.Goal.CHARACTER;
                         case "stream-world" -> LoginSession.Goal.WORLD;
                         case "walk" -> LoginSession.Goal.WALK;
                         case "coexist" -> LoginSession.Goal.COEXIST;
+                        case "engine" -> LoginSession.Goal.ENGINE;
                         case "validate-content" -> LoginSession.Goal.CONTENT;
                         default -> LoginSession.Goal.CONNECTION;
                     };
-                    int status = connect(build, goal);
+                    int status = connect(build, goal, System.getenv());
                     // The game's asset loader owns non-daemon workers in the simulation process.
-                    if (status != 0 || goal == LoginSession.Goal.COEXIST) {
+                    if (status != 0 || goal.simulatesZombies()) {
                         System.exit(status);
                     }
                 }
@@ -59,7 +71,7 @@ public final class Main {
         }
     }
 
-    private static int connect(GameBuild build, LoginSession.Goal goal) {
+    static int connect(GameBuild build, LoginSession.Goal goal, Map<String, String> environment) {
         var stopping = new AtomicBoolean();
         var stopped = new CountDownLatch(1);
         Thread hook = new Thread(() -> {
@@ -72,7 +84,7 @@ public final class Main {
         }, "npc-shutdown");
         Runtime.getRuntime().addShutdownHook(hook);
         try {
-            var config = ConnectionConfig.fromEnvironment(System.getenv());
+            var config = ConnectionConfig.fromEnvironment(environment);
             if ("1".equals(System.getProperty("zomboid.steam"))) {
                 throw new IOException("The supported transport mode is non-Steam");
             }
@@ -83,7 +95,7 @@ public final class Main {
             return new LoginSession(config, catalog, stopping, goal).run();
         } catch (IOException | IllegalArgumentException | LinkageError error) {
             LoginSession.event("FAILED", error.getClass().getSimpleName());
-            if (goal == LoginSession.Goal.COEXIST && !(error instanceof IllegalArgumentException)) {
+            if (goal.simulatesZombies() && !(error instanceof IllegalArgumentException)) {
                 error.printStackTrace(System.err);
             } else {
                 System.err.println(error.getMessage());

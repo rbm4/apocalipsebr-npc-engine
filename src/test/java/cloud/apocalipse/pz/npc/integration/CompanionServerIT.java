@@ -164,6 +164,7 @@ class CompanionServerIT {
                     host.await("NPC_EVENT WORLD_READY chunks=169", Duration.ofSeconds(180));
                     host.await("NPC_EVENT ENGINE_READY", SESSION);
                     host.await("NPC_EVENT WALK_ROUTE ", SESSION);
+                    host.await("NPC_EVENT NATIVE_STRIDE_ACTIVE", SESSION);
                     String prefix = "NPC_EVENT COMPANION_MOVEMENT_ACCEPTED " + body[0] + " ";
                     String[] update = host.awaitEventLine(prefix, SESSION).substring(prefix.length()).split(" ");
                     assertTrue(Float.parseFloat(update[3]) > 0, "Expected a moving native prediction");
@@ -175,6 +176,7 @@ class CompanionServerIT {
                     host.await("NPC_EVENT ENGINE_MOVEMENT_COMPLETE", SESSION);
                     if (observer != null) {
                         observer.await("NPC_EVENT PLAYER_UPDATE_OBSERVED " + body[0] + " " + arrival, SESSION);
+                        observer.await("NPC_EVENT PLAYER_PREDICTION_OBSERVED " + body[0] + " ", SESSION);
                     }
                     String opened = "NPC_EVENT ACTION_SUCCEEDED 1 open ";
                     String door = host.awaitEventLine(opened, SESSION).substring(opened.length());
@@ -196,6 +198,25 @@ class CompanionServerIT {
                     if (observer != null) observer.await("NPC_EVENT CHARACTER_DEPARTED " + body[0] + "\n", SESSION);
                 }
             }
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    @Test
+    void sharedBrainRunsAutonomousRoaming() throws Exception {
+        prepare();
+        try (var server = server("server", firstKey, secondKey, true, "11416,6876,0");
+             var ingress = awaitIngress(server);
+             var host = bot("brain-roam", firstKey, "engine", 30, LOOPBACK, "roam")) {
+            host.await("NPC_EVENT BRAIN_READY companion-roam", SESSION);
+            host.await("NPC_EVENT BRAIN_MODULE_CHANGED none walking", SESSION);
+            host.await("NPC_EVENT BRAIN_MOVE_STARTED", SESSION);
+            host.await("NPC_EVENT NATIVE_STRIDE_ACTIVE", SESSION);
+            host.await("NPC_EVENT COMPANION_MOVEMENT_ACCEPTED", SESSION);
+            host.await("NPC_EVENT BRAIN_MOVE_FINISHED SUCCEEDED", SESSION);
+            assertEquals(0, host.exit(SESSION));
+            assertTrue(host.has("NPC_EVENT BRAIN_RELEASED"));
             server.command("quit");
             assertEquals(0, server.exit(SESSION));
         }
@@ -725,13 +746,18 @@ class CompanionServerIT {
     }
 
     private Child bot(String name, ApiKey key, String action, int hold, String hostname) throws Exception {
+        return bot(name, key, action, hold, hostname, "door-probe");
+    }
+
+    private Child bot(String name, ApiKey key, String action, int hold, String hostname, String behavior) throws Exception {
         var command = javaCommand("2g");
         command.addAll(List.of("-Djavax.net.ssl.trustStore=" + store("client-trust"),
                 "-Djavax.net.ssl.trustStorePassword=" + password, "-cp", botJar + SEP + gameJar, "cloud.apocalipse.pz.npc.Main"));
         if (!action.isEmpty()) command.add(action);
         return child(name, command, Map.of("NPC_TRANSPORT", "companion", "NPC_HOST", hostname,
                 "NPC_PORT", Integer.toString(bridgePort), "NPC_HOLD_SECONDS", Integer.toString(hold),
-                "NPC_COMPANION_API_KEY", credential(key), "NPC_CACHE_DIR", run.resolve("companion-content-cache").toString()));
+                "NPC_COMPANION_API_KEY", credential(key), "NPC_CACHE_DIR", run.resolve("companion-content-cache").toString(),
+                "NPC_COMPANION_BEHAVIOR", behavior));
     }
 
     private ArrayList<String> javaCommand(String heap) {

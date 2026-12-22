@@ -1,12 +1,18 @@
 package cloud.apocalipse.pz.npc.session;
 
+import cloud.apocalipse.pz.agent.features.npc.movement.MovementGrid;
+import cloud.apocalipse.pz.agent.features.npc.movement.MovementPrediction;
+import cloud.apocalipse.pz.locomotion.NativeHumanStride;
+import cloud.apocalipse.pz.agent.features.npc.walking.WalkingPattern;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.PathTarget;
 import cloud.apocalipse.pz.npc.transport.MovementTransport;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import zombie.DummySoundManager;
 import zombie.Lua.LuaEventManager;
 import zombie.SoundManager;
@@ -41,6 +47,14 @@ final class WalkingSession implements AutoCloseable {
     private long nextTick;
     private int sendCounter;
     private boolean finished;
+    private NativeHumanStride companionStride;
+    private long companionStepTime, lastPublication;
+    private float acknowledgedX, acknowledgedY, publishedX, publishedY;
+    private float cornerX, cornerY;
+    private boolean awaitingCorner, nativeStrideReported;
+    private static final double COMPANION_LEAD = 0.65;
+    private static final float COMPANION_FALLBACK_SPEED = 2.0F;
+    private static final long PUBLICATION_NANOS = 100_000_000L;
 
     WalkingSession(IsoCell cell, String username, CharacterAdmission.Spawn spawn,
             CharacterAdmission.Profile profile, PathTarget target) throws IOException {
@@ -79,6 +93,32 @@ final class WalkingSession implements AutoCloseable {
         }
     }
 
+    WalkingPattern.World walkingWorld() {
+        return new WalkingPattern.World() {
+            public boolean walkable(MovementGrid.Tile tile) {
+                return WalkingSession.walkable(square(new WalkingSession.Tile(tile.x(), tile.y())));
+            }
+            public boolean connected(MovementGrid.Tile from, MovementGrid.Tile to) {
+                return canCross(new WalkingSession.Tile(from.x(), from.y()), new WalkingSession.Tile(to.x(), to.y()));
+            }
+            public Predicate<MovementGrid.Tile> buildingScope(MovementGrid.Tile home) {
+                return tile -> false; // Building identity has not been reconstructed by the companion.
+            }
+        };
+    }
+
+    void enableCompanionLocomotion() {
+        companionStride = new NativeHumanStride(actor, true);
+        acknowledgedX = publishedX = actor.getX();
+        acknowledgedY = publishedY = actor.getY();
+    }
+
+    void acknowledgeMovement(float x, float y) {
+        acknowledgedX = x;
+        acknowledgedY = y;
+        if (awaitingCorner && cornerX == x && cornerY == y) awaitingCorner = false;
+    }
+
     boolean finished() { return finished; }
     boolean moving() { return target != null && !finished; }
     boolean arrived() { return "WALK_ARRIVED".equals(outcome); }
@@ -106,13 +146,36 @@ final class WalkingSession implements AutoCloseable {
         target = destination;
         finished = false;
         outcome = null;
+        companionStepTime = 0;
+        awaitingCorner = false;
         LoginSession.event("WALK_STARTED", coordinates());
+    }
+
+    boolean startRoute(List<MovementGrid.Tile> planned) {
+        if (moving() || planned.size() < 2) return false;
+        var current = tile(actor.getX(), actor.getY());
+        if (planned.getFirst().x() != current.x() || planned.getFirst().y() != current.y()) return false;
+        var path = new ArrayDeque<Tile>();
+        for (var step : planned.subList(1, planned.size())) {
+            var next = new Tile(step.x(), step.y());
+            if (Math.abs(current.x() - next.x()) + Math.abs(current.y() - next.y()) != 1 || !canCross(current, next)) {
+                return false;
+            }
+            path.add(next);
+            current = next;
+        }
+        start(new PathTarget(current.x(), current.y()));
+        route.addAll(path);
+        LoginSession.event("WALK_ROUTE", Integer.toString(route.size()));
+        return true;
     }
 
     void cancel() {
         route.clear();
         target = null;
         finished = true;
+        awaitingCorner = false;
+        if (companionStride != null) companionStride.stop();
         actor.setMoving(false);
     }
 
@@ -123,6 +186,10 @@ final class WalkingSession implements AutoCloseable {
     }
 
     void tick(MovementTransport transport) throws IOException {
+        if (companionStride != null) {
+            tickCompanion(transport);
+            return;
+        }
         long now = System.nanoTime();
         if (!moving() || now < nextTick) {
             return;
@@ -164,6 +231,108 @@ final class WalkingSession implements AutoCloseable {
             sendPosition(transport, !atWaypoint, atWaypoint ? 0 : Math.max(0, distance - STEP));
             sendCounter = 0;
         }
+    }
+
+    /** Advance the native stride on the simulation owner, with a bounded lead over accepted position. */
+    private void tickCompanion(MovementTransport transport) throws IOException {
+        long now = System.nanoTime();
+        if (!moving() || now < nextTick) return;
+        nextTick = now + TICK;
+        float elapsed = companionStepTime == 0 ? 0.05F : (float)Math.clamp((now - companionStepTime) / 1e9, 0, 0.15);
+        companionStepTime = now;
+        if (awaitingCorner) return;
+        if (route.isEmpty()) {
+            Tile destination = new Tile(target.x(), target.y());
+            if (from.equals(destination)) { finish(transport, "WALK_ARRIVED"); return; }
+            plan(destination, true);
+            if (route.isEmpty()) { finish(transport, "WALK_BLOCKED"); return; }
+        }
+        double lead = COMPANION_LEAD - Math.hypot(actor.getX() - acknowledgedX, actor.getY() - acknowledgedY);
+        if (lead <= 0.001) {
+            publishCompanionProgress(transport, now, false, 0);
+            return;
+        }
+        Tile first = route.getFirst();
+        face(first);
+        actor.setMoving(true);
+        actor.setRunning(false);
+        actor.setSprinting(false);
+        double stride = companionStride.distance("movement", elapsed, COMPANION_FALLBACK_SPEED);
+        if (companionStride.usedNativeDisplacement() && !nativeStrideReported) {
+            nativeStrideReported = true;
+            LoginSession.event("NATIVE_STRIDE_ACTIVE");
+        }
+        float speed = elapsed > 0 ? (float)Math.min(stride / elapsed, MovementPrediction.COMPANION_SPEED_LIMIT) : 0;
+        double remaining = Math.min(lead, speed * elapsed);
+        boolean force = false;
+        while (remaining > 0.0001 && !route.isEmpty()) {
+            Tile next = route.getFirst();
+            if (!canCross(from, next)) { finish(transport, "WALK_BLOCKED"); return; }
+            float dx = next.x() + 0.5F - actor.getX(), dy = next.y() + 0.5F - actor.getY();
+            double distance = Math.hypot(dx, dy);
+            double step = Math.min(remaining, distance);
+            if (distance > 0.0001) {
+                face(next);
+                if (step < distance) {
+                    setPosition((float)(actor.getX() + dx * step / distance), (float)(actor.getY() + dy * step / distance), actor.getZ());
+                    break;
+                }
+            }
+            setPosition(next.x() + 0.5F, next.y() + 0.5F, actor.getZ());
+            Tile previous = from;
+            from = route.removeFirst();
+            LoginSession.event("WALK_TILE", from.x() + " " + from.y());
+            remaining -= step;
+            if (route.isEmpty()) { finish(transport, "WALK_ARRIVED"); return; }
+            Tile following = route.getFirst();
+            if (next.x() - previous.x() != following.x() - next.x() || next.y() - previous.y() != following.y() - next.y()) {
+                // Preserve the exact corner in the authoritative stream; never coalesce across a turn.
+                cornerX = actor.getX();
+                cornerY = actor.getY();
+                awaitingCorner = cornerX != acknowledgedX || cornerY != acknowledgedY;
+                face(following);
+                force = true;
+                break;
+            }
+        }
+        publishCompanionProgress(transport, now, force, speed);
+    }
+
+    private void face(Tile destination) {
+        double dx = destination.x() + 0.5 - actor.getX(), dy = destination.y() + 0.5 - actor.getY();
+        if (Math.hypot(dx, dy) > 0.0001) actor.setDirectionAngle((float)Math.toDegrees(Math.atan2(dy, dx)));
+    }
+
+    private float lastCompanionSpeed = COMPANION_FALLBACK_SPEED;
+
+    private void publishCompanionProgress(MovementTransport transport, long now, boolean force, float speed) throws IOException {
+        if (speed > 0) lastCompanionSpeed = speed;
+        if (publishedX == actor.getX() && publishedY == actor.getY()) return;
+        if (!force && now - lastPublication < PUBLICATION_NANOS) return;
+        int units = companionPredictionUnits(lastCompanionSpeed);
+        sendPrediction(transport, true, lastCompanionSpeed, units);
+        publishedX = actor.getX();
+        publishedY = actor.getY();
+        lastPublication = now;
+    }
+
+    private int companionPredictionUnits(float speed) {
+        Tile first = route.peekFirst();
+        if (first == null || !canCross(from, first)) return 0;
+        double dx = first.x() + 0.5 - actor.getX(), dy = first.y() + 0.5 - actor.getY();
+        double distance = Math.hypot(dx, dy);
+        if (distance < 0.0001) return 0;
+        double headingX = dx / distance, headingY = dy / distance;
+        Tile previous = first;
+        for (Tile next : route) {
+            if (next.equals(first)) continue;
+            if ((next.x() - previous.x()) * headingX + (next.y() - previous.y()) * headingY < 0.999
+                    || !canCross(previous, next)) break;
+            distance += 1;
+            previous = next;
+            if (distance >= speed + 0.15) break;
+        }
+        return MovementPrediction.units(distance, speed, MovementPrediction.COMPANION_MAX_UNITS);
     }
 
     private void plan(Tile destination, boolean publish) {
@@ -240,6 +409,10 @@ final class WalkingSession implements AutoCloseable {
     }
 
     private void sendPosition(MovementTransport transport, boolean moving, float remaining) throws IOException {
+        sendPrediction(transport, moving, moving ? SPEED : 0, moving ? Math.min(2, (int)(remaining * 8)) : 0);
+    }
+
+    private void sendPrediction(MovementTransport transport, boolean moving, float speed, int units) throws IOException {
         actor.setMoving(moving);
         var prediction = update.prediction;
         prediction.x = actor.getX();
@@ -247,9 +420,9 @@ final class WalkingSession implements AutoCloseable {
         prediction.z = actor.getZ();
         prediction.direction = actor.getDirectionAngleRadians();
         prediction.moveDirection = prediction.direction;
-        prediction.distance = moving ? (byte) Math.min(2, (int) (remaining * 8)) : 0;
+        prediction.distance = moving ? (byte)units : 0;
         prediction.type = (byte) (prediction.distance > 0 ? 1 : 0);
-        prediction.speed = moving ? SPEED : 0;
+        prediction.speed = moving ? speed : 0;
         var flags = NetworkPlayerVariables.getBooleanVariables(actor);
         flags.set(NetworkPlayerVariables.Flags.hasDeferredMovement, moving);
         update.booleanVariables = flags.asShort();
@@ -271,6 +444,9 @@ final class WalkingSession implements AutoCloseable {
             throw new IOException("Server sent a non-finite movement correction");
         }
         setPosition(x, y, z);
+        acknowledgeMovement(x, y);
+        publishedX = x;
+        publishedY = y;
         finishRoute(target == null ? "PLAYER_CORRECTED" : "WALK_CORRECTED");
         actor.setMoving(false);
     }
@@ -288,6 +464,8 @@ final class WalkingSession implements AutoCloseable {
     private void finishRoute(String outcome) {
         route.clear();
         finished = true;
+        awaitingCorner = false;
+        if (companionStride != null) companionStride.stop();
         this.outcome = outcome;
     }
 
@@ -296,6 +474,7 @@ final class WalkingSession implements AutoCloseable {
     }
 
     @Override public void close() {
+        if (companionStride != null) companionStride.close();
         if (actor.getCurrentSquare() != null) {
             actor.getCurrentSquare().getMovingObjects().remove(actor);
         }

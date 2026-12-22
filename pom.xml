@@ -12,8 +12,19 @@
         <pz.decompile.heap>4g</pz.decompile.heap>
         <pz.steam.build>unspecified</pz.steam.build>
         <pz.it.home>/opt/pzserver</pz.it.home>
+        <npc.build.directory>${project.basedir}/target</npc.build.directory>
     </properties>
     <dependencies>
+        <dependency>
+            <groupId>cloud.apocalipse.pz</groupId>
+            <artifactId>apocbr-npc-brain</artifactId>
+            <version>0.1.0-SNAPSHOT</version>
+        </dependency>
+        <dependency>
+            <groupId>cloud.apocalipse.pz</groupId>
+            <artifactId>apocbr-npc-locomotion</artifactId>
+            <version>0.1.0-SNAPSHOT</version>
+        </dependency>
         <dependency>
             <groupId>local.projectzomboid</groupId>
             <artifactId>original-game</artifactId>
@@ -29,6 +40,7 @@
         </dependency>
     </dependencies>
     <build>
+        <directory>${npc.build.directory}</directory>
         <plugins>
             <plugin>
                 <artifactId>maven-compiler-plugin</artifactId>
@@ -41,9 +53,21 @@
             <plugin>
                 <artifactId>maven-jar-plugin</artifactId>
                 <version>3.4.2</version>
-                <configuration><archive><manifest>
+                <configuration><forceCreation>true</forceCreation><archive><manifest>
                     <mainClass>cloud.apocalipse.pz.npc.Main</mainClass>
                 </manifest></archive></configuration>
+            </plugin>
+            <plugin>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.6.2</version>
+                <executions><execution>
+                    <phase>package</phase>
+                    <goals><goal>shade</goal></goals>
+                    <configuration>
+                        <createDependencyReducedPom>false</createDependencyReducedPom>
+                        <artifactSet><includes><include>cloud.apocalipse.pz:apocbr-npc-brain</include><include>cloud.apocalipse.pz:apocbr-npc-locomotion</include></includes></artifactSet>
+                    </configuration>
+                </execution></executions>
             </plugin>
             <plugin>
                 <artifactId>maven-antrun-plugin</artifactId>

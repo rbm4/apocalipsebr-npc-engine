@@ -4,6 +4,8 @@ import cloud.apocalipse.pz.companion.Wire;
 import cloud.apocalipse.pz.companion.ModWire;
 import se.krka.kahlua.vm.JavaFunction;
 import cloud.apocalipse.pz.companion.ZombieWire;
+import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.CompanionBehavior;
+import cloud.apocalipse.pz.npc.transport.MovementTransport;
 import cloud.apocalipse.pz.npc.world.WorldBootstrap;
 import cloud.apocalipse.pz.npc.world.WorldStream;
 import java.io.DataInputStream;
@@ -32,12 +34,15 @@ public final class CompanionWorldSession implements AutoCloseable {
     private Wire.ChunkPosition center;
     private WalkingSession localActor;
     private GameplaySession gameplay;
+    private CompanionBrain brain;
     private CoexistenceSession coexistence;
     private long ticks;
     private volatile ModWire.Command pendingMod;
     private Object previousModSender;
     private JavaFunction modSender;
     private volatile Wire.MovementRequest pendingMovement;
+    // Native-owner only: the newest position on the same straight leg, or its exact corner/final stop.
+    private Wire.MovementRequest deferredMovement;
     private volatile Wire.DoorRequest pendingDoor;
     private int cursor;
     private int changed;
@@ -83,9 +88,14 @@ public final class CompanionWorldSession implements AutoCloseable {
     public boolean ready() { return localActor != null; }
     public long sweepStarted() { return sweepStarted; }
 
-    public void startCycles(boolean gameplayEnabled) throws IOException {
+    public void startCycles(boolean gameplayEnabled, CompanionBehavior behavior) throws IOException {
         if (gameplayEnabled) {
-            gameplay = new GameplaySession(world, localActor, request -> pendingDoor = request);
+            localActor.enableCompanionLocomotion();
+            if (behavior == CompanionBehavior.DOOR_PROBE) {
+                gameplay = new GameplaySession(world, localActor, request -> pendingDoor = request);
+            } else {
+                brain = new CompanionBrain(localActor);
+            }
             coexistence = CoexistenceSession.companion(world, localActor);
         }
         var env = zombie.Lua.LuaManager.env;
@@ -108,12 +118,24 @@ public final class CompanionWorldSession implements AutoCloseable {
         if (coexistence != null) coexistence.tickCompanion();
         var player = localActor.actor();
         float x = player.getX(), y = player.getY();
-        if (gameplay != null && pendingMovement == null && pendingDoor == null) gameplay.tick(update -> {
+        MovementTransport movement = update -> {
             var prediction = update.prediction;
-            pendingMovement = new Wire.MovementRequest(actor.onlineId(), prediction.type, prediction.x, prediction.y,
+            var sample = new Wire.MovementRequest(actor.onlineId(), prediction.type, prediction.x, prediction.y,
                     prediction.z, prediction.direction, prediction.moveDirection, prediction.speed, prediction.distance,
                     update.booleanVariables);
-        });
+            if (pendingMovement == null) pendingMovement = sample;
+            else deferredMovement = sample;
+        };
+        if (pendingDoor == null) {
+            if (pendingMovement == null) {
+                if (gameplay != null) gameplay.tick(movement);
+                if (brain != null) brain.tick(movement);
+            } else if (localActor.moving()) {
+                // Locomotion stays on its 50 ms owner clock while IO is in flight. The
+                // walking controller limits speculation and pauses at unconfirmed corners.
+                localActor.tick(movement);
+            }
+        }
         if (player.getX() != x || player.getY() != y) LuaEventManager.triggerEvent("OnPlayerMove", player);
         LuaEventManager.triggerEvent("OnPlayerUpdate", player);
         LuaEventManager.triggerEvent("OnTick", (double) ++ticks);
@@ -159,8 +181,9 @@ public final class CompanionWorldSession implements AutoCloseable {
                     Float.toString(result.x()), Float.toString(result.y()), Float.toString(result.z()));
             localActor.reconcilePosition(result.x(), result.y(), result.z());
             localActor.reportCorrection();
-            gameplay.interrupt("server-correction");
+            if (gameplay != null) gameplay.interrupt("server-correction");
             recenter(Wire.ChunkPosition.at(result.x(), result.y()));
+            deferredMovement = null;
             pendingMovement = null;
             return;
         }
@@ -169,9 +192,11 @@ public final class CompanionWorldSession implements AutoCloseable {
         }
         LoginSession.event("COMPANION_MOVEMENT_ACCEPTED", Short.toString(actor.onlineId()), Float.toString(result.x()),
                 Float.toString(result.y()), Float.toString(result.z()), Float.toString(sent.speed()));
+        localActor.acknowledgeMovement(result.x(), result.y());
         recenter(Wire.ChunkPosition.at(result.x(), result.y()));
-        if (localActor.arrived()) LoginSession.event("ENGINE_MOVEMENT_COMPLETE");
-        pendingMovement = null;
+        if (localActor.arrived() && sent.speed() == 0 && deferredMovement == null) LoginSession.event("ENGINE_MOVEMENT_COMPLETE");
+        pendingMovement = deferredMovement;
+        deferredMovement = null;
     }
 
     private void recenter(Wire.ChunkPosition next) throws IOException {
@@ -262,6 +287,7 @@ public final class CompanionWorldSession implements AutoCloseable {
         pendingMod = null;
         try {
             try {
+                if (brain != null) brain.close();
                 if (gameplay != null) gameplay.close();
             } finally {
                 try {

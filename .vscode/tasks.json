@@ -2,7 +2,19 @@
     "version": "2.0.0",
     "tasks": [
         {
+            "label": "Build shared NPC brain",
+            "type": "shell",
+            "command": "mvn",
+            "args": ["-f", "npc-shared/pom.xml", "install", "-DskipTests"],
+            "options": {
+                "cwd": "${workspaceFolder}/../apocalipsebr-zomboid-patches",
+                "env": { "JAVA_HOME": "C:/Program Files/Java/jdk-25" }
+            },
+            "problemMatcher": []
+        },
+        {
             "label": "Build local NPC engine",
+            "dependsOn": ["Build shared NPC brain"],
             "type": "shell",
             "command": "mvn",
             "args": [
@@ -32,6 +44,7 @@
         },
         {
             "label": "Build local NPC server agent",
+            "dependsOn": ["Build shared NPC brain"],
             "type": "shell",
             "command": "mvn",
             "args": [

@@ -231,21 +231,32 @@ public final class CompanionConnection {
             Wire.Kind command, Wire.Kind response, byte[] payload) throws IOException {
         arm(Wire.IDLE_MS);
         long request = nextRequest++;
-        Wire.send(output, command, generation, request, payload);
-        var frame = Wire.readHeader(input);
-        if (!frame.matches(response, generation, request)
-                || response == ZOMBIE_RESULT && frame.size() > ZombieWire.RESULT_BYTES
-                || response == MOD_RESULT && frame.size() > ModWire.MAX_RESULT_BYTES) {
-            throw new IOException("Invalid companion response to " + command);
+        long started = System.nanoTime();
+        try {
+            Wire.send(output, command, generation, request, payload);
+            var frame = Wire.readHeader(input);
+            if (!frame.matches(response, generation, request)
+                    || response == ZOMBIE_RESULT && frame.size() > ZombieWire.RESULT_BYTES
+                    || response == MOD_RESULT && frame.size() > ModWire.MAX_RESULT_BYTES) {
+                throw new IOException("Invalid companion response to " + command);
+            }
+            var result = Wire.payload(input, frame);
+            arm(Wire.IDLE_MS);
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            if (elapsed >= 1000) LoginSession.event("COMPANION_SLOW_REQUEST", command.name(), "sequence=" + request, "elapsedMs=" + elapsed);
+            return result;
+        } catch (IOException failure) {
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            LoginSession.event("COMPANION_REQUEST_FAILED", command.name(), "sequence=" + request,
+                    "elapsedMs=" + elapsed, failure.getClass().getSimpleName());
+            throw new IOException("Companion " + command + " sequence=" + request + " failed after " + elapsed + "ms", failure);
         }
-        var result = Wire.payload(input, frame);
-        arm(Wire.IDLE_MS);
-        return result;
     }
 
     private void maintain(DataInputStream input, DataOutputStream output, long generation, boolean persistent, boolean gameplay, boolean indefinite)
             throws IOException, InterruptedException {
         long nextZombieExchange = System.nanoTime();
+        boolean chunkDue = false;
         long finish = persistent ? Long.MAX_VALUE : System.nanoTime() + config.hold().toNanos();
         long worldDeadline = System.nanoTime() + config.worldTimeout().toNanos();
         boolean worldReady = false;
@@ -317,7 +328,9 @@ public final class CompanionConnection {
                             world.sweepStarted() + config.worldTimeout().toNanos());
                     bytes.reset();
                 }
-                if (gameplay && cycleTick != null && System.nanoTime() - nextZombieExchange >= 0) {
+                // At most one background exchange between movement opportunities. Alternate
+                // zombies and chunks when both are due, even under sustained movement traffic.
+                if (!chunkDue && gameplay && cycleTick != null && System.nanoTime() - nextZombieExchange >= 0) {
                     long sentAt = System.nanoTime();
                     long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
                     var report = awaitContent(world::zombieReport, input, output, generation, ownerDeadline);
@@ -326,22 +339,24 @@ public final class CompanionConnection {
                     var result = ZombieWire.Result.read(response);
                     awaitContent(() -> { world.applyZombies(result, sentAt); return null; }, input, output, generation, ownerDeadline);
                     nextZombieExchange = sentAt + TimeUnit.MILLISECONDS.toNanos(200);
-                    bytes.reset();
-                }
-                world.query().write(new DataOutputStream(bytes));
-                var response = contentExchange(input, output, generation, WORLD_CHUNK, WORLD_CHUNK_STATE, bytes.toByteArray());
-                boolean completedSweep = awaitContent(() -> world.apply(response), input, output, generation,
-                        world.sweepStarted() + config.worldTimeout().toNanos());
-                if (completedSweep) {
-                    bytes.reset();
-                    new DataOutputStream(bytes).writeShort(actor.baseline().onlineId());
-                    var clock = contentExchange(input, output, generation, WORLD_TIME, WORLD_TIME_STATE, bytes.toByteArray());
-                    awaitContent(() -> { world.applyClock(clock); return null; }, input, output, generation,
+                    chunkDue = true;
+                } else {
+                    world.query().write(new DataOutputStream(bytes));
+                    var response = contentExchange(input, output, generation, WORLD_CHUNK, WORLD_CHUNK_STATE, bytes.toByteArray());
+                    boolean completedSweep = awaitContent(() -> world.apply(response), input, output, generation,
                             world.sweepStarted() + config.worldTimeout().toNanos());
+                    chunkDue = false;
+                    if (completedSweep) {
+                        bytes.reset();
+                        new DataOutputStream(bytes).writeShort(actor.baseline().onlineId());
+                        var clock = contentExchange(input, output, generation, WORLD_TIME, WORLD_TIME_STATE, bytes.toByteArray());
+                        awaitContent(() -> { world.applyClock(clock); return null; }, input, output, generation,
+                                world.sweepStarted() + config.worldTimeout().toNanos());
+                    }
                 }
                 if (world.ready() && !worldReady) {
                     worldReady = true;
-                    awaitContent(() -> { world.startCycles(gameplay); return null; }, input, output, generation,
+                    awaitContent(() -> { world.startCycles(gameplay, config.behavior()); return null; }, input, output, generation,
                             world.sweepStarted() + config.worldTimeout().toNanos());
                     cycleTick = nativeOwner.scheduleWithFixedDelay(() -> {
                         try {

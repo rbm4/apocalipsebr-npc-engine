@@ -21,6 +21,14 @@ class MovementWireTest {
     private static final Wire.MovementResult CORRECTION = new Wire.MovementResult((short) 768,
             Wire.MovementStatus.CORRECTED, 11417.5f, 6877.5f, 0);
 
+    @Test void sharedPredictionClipsToStraightLookaheadAndWireLimit() {
+        var maximum = cloud.apocalipse.pz.agent.features.npc.movement.MovementPrediction.COMPANION_MAX_UNITS;
+        assertEquals(10, cloud.apocalipse.pz.agent.features.npc.movement.MovementPrediction.units(5, 2, maximum));
+        assertEquals(4, cloud.apocalipse.pz.agent.features.npc.movement.MovementPrediction.units(0.65, 2, maximum));
+        assertEquals(0, cloud.apocalipse.pz.agent.features.npc.movement.MovementPrediction.units(0.1, 2, maximum));
+        assertEquals(0, cloud.apocalipse.pz.agent.features.npc.movement.MovementPrediction.units(5, 0, maximum));
+    }
+
     @Test void framesMatchGoldenBytesAndCorrelateResults() throws Exception {
         var bytes = new ByteArrayOutputStream();
         var output = new DataOutputStream(bytes);

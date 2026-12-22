@@ -91,6 +91,7 @@ public final class Main {
                     throw new IllegalArgumentException("Companion mode currently supports engine, stream-world, validate-content and connect");
                 }
                 var config = ConnectionConfig.Companion.fromEnvironment(environment);
+                LoginSession.openEventLog(config.cache());
                 LoginSession.event("RUNTIME_VALIDATED", build.sha256(), "companion");
                 new CompanionConnection(config, build, stopping).run(goal == LoginSession.Goal.ENGINE || goal == LoginSession.Goal.WORLD, goal != LoginSession.Goal.CONNECTION,
                         goal == LoginSession.Goal.ENGINE, goal == LoginSession.Goal.ENGINE && config.hold().isZero());
@@ -124,6 +125,7 @@ public final class Main {
             LoginSession.event("STOPPED");
             return 1;
         } finally {
+            LoginSession.closeEventLog();
             stopped.countDown();
             if (!stopping.get()) {
                 try {

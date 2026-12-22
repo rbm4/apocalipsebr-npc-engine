@@ -13,6 +13,10 @@ import cloud.apocalipse.pz.npc.world.WorldStream;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
 import java.time.Duration;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -27,6 +31,7 @@ import zombie.network.packets.service.ChecksumPacket;
 
 public final class LoginSession {
     private static final PrintStream EVENTS = System.out;
+    private static PrintStream eventLog;
     private static final Set<String> DENIALS = Set.of("InvalidUsernamePassword", "UnknownUsername", "AlreadyConnected",
             "ServerFull", "AccessDenied", "Banned", "BannedReason", "ClientVersionMismatch", "WrongAuthenticationMethod",
             "InvalidUsername", "Ping", "UserPasswordRequired");
@@ -324,6 +329,10 @@ public final class LoginSession {
             var prediction = new Prediction();
             prediction.parse(payload, null);
             event("PLAYER_UPDATE_OBSERVED", id + " " + prediction.x + " " + prediction.y + " " + prediction.z);
+            if (prediction.type == 1 && prediction.distance > 0) {
+                event("PLAYER_PREDICTION_OBSERVED", Short.toString(id), "units=" + prediction.distance,
+                        "speed=" + prediction.speed);
+            }
         }
         if (character != null && (stage == Stage.ADMITTING_CHARACTER || stage == Stage.HOLDING && coexistence == null)) {
             switch (character.receive(transport, type, payload)) {
@@ -353,8 +362,24 @@ public final class LoginSession {
         deadline = System.nanoTime() + duration.toNanos();
     }
 
-    public static void event(String event, String... details) {
-        EVENTS.println("NPC_EVENT " + event + (details.length == 0 ? "" : " " + String.join(" ", details)));
+    public static synchronized void openEventLog(Path cache) throws IOException {
+        Path directory = Files.createDirectories(cache.resolve("run-logs"));
+        Path log = Files.createTempFile(directory, "npc-", ".log");
+        eventLog = new PrintStream(Files.newOutputStream(log), true, StandardCharsets.UTF_8);
+        event("EVENT_LOG", log.toAbsolutePath().toString());
+    }
+
+    public static synchronized void closeEventLog() {
+        if (eventLog != null) {
+            eventLog.close();
+            eventLog = null;
+        }
+    }
+
+    public static synchronized void event(String event, String... details) {
+        String line = "NPC_EVENT " + event + (details.length == 0 ? "" : " " + String.join(" ", details));
+        EVENTS.println(line);
+        if (eventLog != null) eventLog.println(Instant.now() + " " + line);
     }
 
     private static int fail(String event, String reason) {

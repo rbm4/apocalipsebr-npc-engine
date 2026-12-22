@@ -24,7 +24,20 @@ public record ConnectionConfig(String host, int port, int localPort, String user
         }
     }
 
-    public record Companion(String host, int port, ApiKey apiKey, Duration timeout, Duration hold, Path cache, Duration contentTimeout, Duration worldTimeout) {
+    public enum CompanionBehavior {
+        ROAM, DOOR_PROBE;
+
+        static CompanionBehavior fromEnvironment(Map<String, String> env) {
+            return switch (env.getOrDefault("NPC_COMPANION_BEHAVIOR", "roam")) {
+                case "roam" -> ROAM;
+                case "door-probe" -> DOOR_PROBE;
+                default -> throw new IllegalArgumentException("NPC_COMPANION_BEHAVIOR must be roam or door-probe");
+            };
+        }
+    }
+
+    public record Companion(String host, int port, ApiKey apiKey, Duration timeout, Duration hold, Path cache,
+                            Duration contentTimeout, Duration worldTimeout, CompanionBehavior behavior) {
         public static Companion fromEnvironment(Map<String, String> env) {
             return new Companion(required(env, "NPC_HOST"), number(env, "NPC_PORT", 16271, 1, 65535),
                     ApiKey.parse(required(env, "NPC_COMPANION_API_KEY")),
@@ -33,7 +46,8 @@ public record ConnectionConfig(String host, int port, int localPort, String user
                     (env.containsKey("NPC_CACHE_DIR") ? Path.of(required(env, "NPC_CACHE_DIR"))
                             : Path.of(System.getProperty("user.home"), ".apocbr-npc-engine")).toAbsolutePath(),
                     Duration.ofSeconds(number(env, "NPC_CONTENT_TIMEOUT_SECONDS", 3600, 30, 86400)),
-                    Duration.ofSeconds(number(env, "NPC_WORLD_TIMEOUT_SECONDS", 180, 30, 600)));
+                    Duration.ofSeconds(number(env, "NPC_WORLD_TIMEOUT_SECONDS", 180, 30, 600)),
+                    CompanionBehavior.fromEnvironment(env));
         }
     }
 

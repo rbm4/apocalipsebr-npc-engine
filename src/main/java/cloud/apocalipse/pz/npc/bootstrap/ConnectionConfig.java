@@ -38,7 +38,8 @@ public record ConnectionConfig(String host, int port, int localPort, String user
     }
 
     public record Companion(String host, int port, ApiKey apiKey, Duration timeout, Duration hold, Path cache,
-                            Duration contentTimeout, Duration worldTimeout, CompanionBehavior behavior) {
+                            Duration contentTimeout, Duration worldTimeout, CompanionBehavior behavior,
+                            String alifeProfile, boolean alifeConsole) {
         public static Companion fromEnvironment(Map<String, String> env) {
             return new Companion(required(env, "NPC_HOST"), number(env, "NPC_PORT", 16271, 1, 65535),
                     ApiKey.parse(required(env, "NPC_COMPANION_API_KEY")),
@@ -48,7 +49,8 @@ public record ConnectionConfig(String host, int port, int localPort, String user
                             : Path.of(System.getProperty("user.home"), ".apocbr-npc-engine")).toAbsolutePath(),
                     Duration.ofSeconds(number(env, "NPC_CONTENT_TIMEOUT_SECONDS", 3600, 30, 86400)),
                     Duration.ofSeconds(number(env, "NPC_WORLD_TIMEOUT_SECONDS", 180, 30, 600)),
-                    CompanionBehavior.fromEnvironment(env));
+                    CompanionBehavior.fromEnvironment(env), env.get("NPC_ALIFE_PROFILE"),
+                    Boolean.parseBoolean(env.getOrDefault("NPC_ALIFE_CONSOLE", "false")));
         }
     }
 

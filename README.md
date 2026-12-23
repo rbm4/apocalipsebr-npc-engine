@@ -114,7 +114,20 @@ The content runtime stages the selected local mods in a fresh directory under `N
 
 ### Bundled A-Life decision runtime
 
-Set `NPC_COMPANION_BEHAVIOR=alife` in companion `engine` mode to select the experimental Lua brain. Maven bundles the maintained Project A-Life source fork from `src/main/lua` in the shaded JAR. The headless runtime compiles selected Lua modules with the game's Kahlua interpreter in a separate actor-owned environment. A-Life's upstream decision scheduler, actor registry, patrol program and action ledger select movement and retreat intents, while the existing companion protocol executes validated movement. See the [integration report](.docs/2026-12-23-alife-headless-integration-report.md) for the scope, tests and remaining milestones.
+Set `NPC_COMPANION_BEHAVIOR=alife` in companion `engine` mode to select the Lua brain. Maven bundles the maintained Project A-Life source fork from `src/main/lua` in the shaded JAR. The headless runtime executes it in an actor-owned Kahlua environment and sends validated movement and route-action requests to the server. See the [milestone plan](.docs/2026-12-23-alife-npc-implementation-milestones.md) for scope and verification.
+
+Start `engine` directly with `NPC_ALIFE_CONSOLE=true` to send orders over its standard input. Wait for `ALIFE_CONTROL_READY`, then enter one command per line.
+
+| Command | Effect |
+| --- | --- |
+| `hold` | Cancels the current route and holds position. A-Life can still retreat from immediate danger. |
+| `patrol 11419,6878,0` | Sets a nearby walkable same-floor anchor and patrols around it. |
+| `follow PlayerName` | Follows the named player while they are visible in the server observation. Holds during contact loss and resumes if they return. |
+| `profile patrol` or `profile roam` | Selects a supported behavior profile. The direct order continues to take precedence until cleared. |
+| `resume` | Clears the direct order and returns control to the selected profile. |
+| `status` | Prints the lease generation, profile, desired and active order, module, decision, action status, anchor and leader. |
+
+The engine restores the profile, patrol anchor and last direct order from `alife-control` under its companion cache, scoped to the server endpoint and API key ID. Set `NPC_ALIFE_PROFILE` to explicitly override the saved profile at startup. Follow resolves the username from fresh server observations after reconnect. The console belongs to the local engine process and requires no new server command endpoint.
 
 `stream-world` uses the server's world dictionary and the installed game's tile definitions. It reports native floor, wall, and door counts at `WORLD_READY` and applies incoming chunk object state and door changes during `NPC_HOLD_SECONDS`. Set `NPC_RELOAD_CENTER=true` to evict and request the center chunk again before the hold starts. The server's ordinary player-update timeout still applies during the hold. The cell supports native square and object lookups for this window. Room and zone metadata, local procedural generation, and gameplay simulation remain outside this milestone.
 

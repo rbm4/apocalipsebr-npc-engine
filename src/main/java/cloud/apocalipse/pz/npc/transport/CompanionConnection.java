@@ -387,7 +387,7 @@ public final class CompanionConnection {
                 }
                 if (world.ready() && !worldReady) {
                     worldReady = true;
-                    awaitContent(() -> { world.startCycles(gameplay, config.behavior()); return null; }, input, output, generation,
+                    awaitContent(() -> { world.startCycles(gameplay, config); return null; }, input, output, generation,
                             world.sweepStarted() + config.worldTimeout().toNanos());
                     cycleTick = nativeOwner.scheduleWithFixedDelay(() -> {
                         try {

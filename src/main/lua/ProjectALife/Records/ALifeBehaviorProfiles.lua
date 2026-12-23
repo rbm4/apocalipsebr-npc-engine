@@ -160,6 +160,14 @@ for _, profile in ipairs(definitions) do byId[profile.id] = profile end
 
 local resolved = {}
 
+function Profiles.register(definition)
+    local id = definition.id
+    if byId[id] ~= nil then return false end
+    byId[id], resolved[id] = definition, nil
+    definitions[#definitions + 1] = definition
+    return true
+end
+
 function Profiles.get(id)
     if id == nil then return nil end
     local hit = resolved[id]

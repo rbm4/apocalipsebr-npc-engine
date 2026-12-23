@@ -18,7 +18,7 @@ class ObservationWireTest {
         var contact = new ObservationWire.Contact(ObservationWire.Kind.CLIENT_ZOMBIE, (short) 42, 9, 104, 100, 0);
         var result = new ObservationWire.Exchange(NO_GRANTS, snapshot(List.of(contact)));
         byte[] payload = encode(result);
-        assertEquals("020142c8000042c80000000000003f4000003f0000005102010102002a0000000942d0000042c8000000000000030000",
+        assertEquals("030142c8000042c80000000000003f4000003f0000005102010102002a0000000942d0000042c8000000000000030000",
                 HexFormat.of().formatHex(payload));
         var bytes = new ByteArrayOutputStream();
         Wire.send(new DataOutputStream(bytes), Wire.Kind.OBSERVE_RESULT, 7, 42, payload);
@@ -43,7 +43,14 @@ class ObservationWireTest {
             byte[] bytes = encode(new ObservationWire.Exchange(NO_GRANTS, snapshot(List.of(contact))));
             assertThrows(IOException.class, () -> ObservationWire.Exchange.read(input(bytes)));
         }
-        assertThrows(IOException.class, () -> ObservationWire.Exchange.read(input(new byte[]{3, 0, 3, 0, 0})));
+        assertThrows(IOException.class, () -> ObservationWire.Exchange.read(input(new byte[]{4, 0, 3, 0, 0})));
+    }
+
+    @Test void carriesTheServerPlayerNameSeparatelyFromOnlineIdentity() throws IOException {
+        var contact = new ObservationWire.Contact(ObservationWire.Kind.PLAYER, (short) 42, 9,
+                104, 100, 0, "FixtureLeader");
+        var result = new ObservationWire.Exchange(NO_GRANTS, snapshot(List.of(contact)));
+        assertEquals(result, ObservationWire.Exchange.read(input(encode(result))));
     }
 
     private static ObservationWire.Snapshot snapshot(List<ObservationWire.Contact> contacts) {

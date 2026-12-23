@@ -42,6 +42,8 @@ Implement one milestone at a time. Close each milestone with its acceptance evid
 
 **Done when.** Hold stops an active route, a new anchor changes the patrol area, and follow tracks an eligible leader and handles loss of contact. An authorized reconnect restores the intended configuration and orders. Unsupported profiles and unauthorized or stale orders are rejected.
 
+**Verification.** `CompanionServerIT#bundledALifeAcceptsLocalOrdersAndRestoresProfileAndAnchor` passed against the original B42.23.0 server in fixture `non-steam-7201795500283012653`. Local stdin stopped an active patrol, applied a new anchor, selected `roam`, and rejected an unsupported profile. A new lease restored the profile, anchor and hold order. The companion followed a regular multiplayer player with server-accepted movement, then held after the player disconnected. Lua tests cover retargeting as the observed leader moves. The control queue belongs to one local process and generation. The saved operator settings restore intentionally through the companion cache.
+
 ## 6. Native physiology
 
 **Scope.** Trace the exact B42.23.0 vanilla call order, clock scaling and multiplayer guards before selecting detached-body update hooks. Advance the relevant stats, endurance, body damage, nutrition and other required physiology on the server once per applicable update. Expand the observations from milestone 2 with documented units and connect A-Life need policy to those values. Verify persistence capture.

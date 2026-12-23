@@ -12,8 +12,9 @@ public final class ObservationWire {
     public static final int CONTACT_LIMIT = 16;
     public static final int RADIUS = 5;
     public static final int MAX_AGE_MS = 1250;
-    public static final int RESULT_BYTES = 2 + 24 + CONTACT_LIMIT * 19 + ZombieWire.RESULT_BYTES;
-    private static final int VERSION = 2;
+    public static final int MAX_PLAYER_NAME = 68;
+    public static final int RESULT_BYTES = 2 + 24 + CONTACT_LIMIT * (21 + 3 * MAX_PLAYER_NAME) + ZombieWire.RESULT_BYTES;
+    private static final int VERSION = 3;
 
     private ObservationWire() { }
 
@@ -21,9 +22,17 @@ public final class ObservationWire {
         PLAYER, SERVER_ZOMBIE, CLIENT_ZOMBIE, LEASE_ZOMBIE, OTHER_LEASE_ZOMBIE
     }
 
-    public record Contact(Kind kind, short id, int instance, float x, float y, float z) {
+    public record Contact(Kind kind, short id, int instance, float x, float y, float z, String playerName) {
+        public Contact(Kind kind, short id, int instance, float x, float y, float z) {
+            this(kind, id, instance, x, y, z, null);
+        }
         public boolean zombie() { return kind != Kind.PLAYER; }
         public String identity() { return (zombie() ? "z:" : "p:") + id + ":" + instance; }
+    }
+
+    public static boolean validPlayerName(String name) {
+        return name != null && !name.isBlank() && name.length() <= MAX_PLAYER_NAME
+                && name.codePoints().noneMatch(Character::isISOControl);
     }
 
     public record Snapshot(float x, float y, float z, float health, float endurance,
@@ -50,6 +59,7 @@ public final class ObservationWire {
                 out.writeFloat(contact.x());
                 out.writeFloat(contact.y());
                 out.writeFloat(contact.z());
+                if (!contact.zombie()) out.writeUTF(contact.playerName());
             }
         }
 
@@ -72,8 +82,14 @@ public final class ObservationWire {
             for (int i = 0; i < count; i++) {
                 int kind = in.readUnsignedByte();
                 if (kind >= kinds.length) throw new IOException("Unknown companion contact kind");
-                var contact = new Contact(kinds[kind], in.readShort(), in.readInt(),
-                        in.readFloat(), in.readFloat(), in.readFloat());
+                short id = in.readShort();
+                int instance = in.readInt();
+                float cx = in.readFloat(), cy = in.readFloat(), cz = in.readFloat();
+                String playerName = version >= 3 && kinds[kind] == Kind.PLAYER ? in.readUTF() : null;
+                if (version >= 3 && kinds[kind] == Kind.PLAYER && !validPlayerName(playerName)) {
+                    throw new IOException("Invalid companion player contact name");
+                }
+                var contact = new Contact(kinds[kind], id, instance, cx, cy, cz, playerName);
                 if (contact.id() < 0 || contact.z() != z
                         || !(Math.hypot(contact.x() - x, contact.y() - y) <= RADIUS)
                         || !identities.add(contact.identity())) throw new IOException("Invalid companion contact");
@@ -96,7 +112,7 @@ public final class ObservationWire {
 
         public static Exchange read(DataInputStream in) throws IOException {
             int version = in.readUnsignedByte();
-            if (version != 1 && version != VERSION) throw new IOException("Unsupported companion observation version");
+            if (version < 1 || version > VERSION) throw new IOException("Unsupported companion observation version");
             int present = in.readUnsignedByte();
             if (present > 1) throw new IOException("Invalid companion observation status");
             var snapshot = present == 1 ? Snapshot.read(in, version) : null;

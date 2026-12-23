@@ -8,6 +8,7 @@ import cloud.apocalipse.pz.npc.content.ALifeLua;
 import cloud.apocalipse.pz.npc.transport.MovementTransport;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Locale;
 import java.util.function.Predicate;
 import se.krka.kahlua.vm.JavaFunction;
 import se.krka.kahlua.vm.KahluaTable;
@@ -53,6 +54,9 @@ final class ALifeBrain implements AutoCloseable {
                 count == 4 && frame.get(0) instanceof Double x && frame.get(1) instanceof Double y
                         && frame.get(2) instanceof Double threatX && frame.get(3) instanceof Double threatY
                         ? retreatTarget(x, y, threatX, threatY) : null));
+        callbacks.rawset("loadedAt", (JavaFunction) (frame, count) -> frame.push(count == 3
+                && frame.get(0) instanceof Double x && frame.get(1) instanceof Double y
+                && frame.get(2) instanceof Double z && walking.walkablePosition(x, y, z)));
         runtime = (KahluaTable) lua.call(lua.require("HeadlessNPC/DecisionRuntime"),
                 actor.getUsername(), (double) actor.getX(), (double) actor.getY(), (double) floor, callbacks,
                 GameTime.getInstance().getWorldAgeHours(), (double) GameTime.getInstance().getMonth(),
@@ -60,6 +64,37 @@ final class ALifeBrain implements AutoCloseable {
         LoginSession.event("ALIFE_READY", Short.toString(actor.getOnlineID()));
         LoginSession.event("ALIFE_DECISION_LOOP_READY");
         LoginSession.event("ENGINE_READY");
+    }
+
+    boolean validAnchor(ALifeControl.Anchor anchor, boolean limitDistance) {
+        var actor = walking.actor();
+        return walking.walkablePosition(anchor.x(), anchor.y(), anchor.z())
+                && (!limitDistance || Math.hypot(anchor.x() + 0.5 - actor.getX(), anchor.y() + 0.5 - actor.getY()) <= 18);
+    }
+
+    boolean isSelf(String name) { return walking.actor().getUsername().equalsIgnoreCase(name); }
+
+    void applyControl(String profile, ALifeControl.Kind order, ALifeControl.Anchor anchor, String leader) throws IOException {
+        KahluaTable home = anchor == null ? null : point(anchor.x() + 0.5, anchor.y() + 0.5, anchor.z());
+        if (!Boolean.TRUE.equals(lua.call(runtime.rawget("profile"), profile, home))) {
+            throw new IOException("A-Life rejected the selected profile");
+        }
+        var actor = walking.actor();
+        KahluaTable orderAnchor = order == ALifeControl.Kind.HOLD ? point(actor.getX(), actor.getY(), actor.getZ()) : home;
+        if (!Boolean.TRUE.equals(lua.call(runtime.rawget("order"), order.name().toLowerCase(Locale.ROOT),
+                orderAnchor, null, leader == null ? null : leader.toLowerCase(Locale.ROOT)))) {
+            throw new IOException("A-Life rejected the selected order");
+        }
+    }
+
+    KahluaTable controlStatus() throws IOException { return (KahluaTable) lua.call(runtime.rawget("status")); }
+
+    private KahluaTable point(double x, double y, double z) {
+        var point = lua.table();
+        point.rawset("x", x);
+        point.rawset("y", y);
+        point.rawset("z", z);
+        return point;
     }
 
     private static Wire.Gait routeGait(String pace) {
@@ -119,11 +154,7 @@ final class ALifeBrain implements AutoCloseable {
         }
         if (target == null) target = reachableTarget(actor.getX(), actor.getY(), 2, farther);
         if (target == null) return null;
-        var point = lua.table();
-        point.rawset("x", target.x() + 0.5);
-        point.rawset("y", target.y() + 0.5);
-        point.rawset("z", (double) floor);
-        return point;
+        return point(target.x() + 0.5, target.y() + 0.5, floor);
     }
 
     private PathTarget reachableTarget(double x, double y, int maxRadius, Predicate<PathTarget> allowed) {
@@ -195,7 +226,7 @@ final class ALifeBrain implements AutoCloseable {
         sample.rawset("alive", snapshot.alive());
         sample.rawset("asleep", snapshot.asleep());
         sample.rawset("onFloor", snapshot.onFloor());
-        sample.rawset("gait", snapshot.gait().name().toLowerCase(java.util.Locale.ROOT));
+        sample.rawset("gait", snapshot.gait().name().toLowerCase(Locale.ROOT));
         sample.rawset("complete", snapshot.complete());
         sample.rawset("woundedParts", (double) snapshot.woundedParts());
         sample.rawset("bleedingParts", (double) snapshot.bleedingParts());
@@ -208,6 +239,7 @@ final class ALifeBrain implements AutoCloseable {
             view.rawset("id", (double) contact.id());
             view.rawset("kind", contact.kind().name());
             view.rawset("zombie", contact.zombie());
+            if (contact.playerName() != null) view.rawset("playerKey", contact.playerName().toLowerCase(Locale.ROOT));
             view.rawset("x", (double) contact.x());
             view.rawset("y", (double) contact.y());
             view.rawset("z", (double) contact.z());

@@ -20,6 +20,7 @@ public final class ALifeLua {
     private final KahluaThread thread;
     private final Map<String, Object> modules = new HashMap<>();
     private final Set<String> loading = new HashSet<>();
+    private final java.util.Random random = new java.util.Random();
 
     public ALifeLua(Path stdlib) throws IOException {
         environment.rawset("_G", environment);
@@ -35,6 +36,15 @@ public final class ALifeLua {
         try (InputStream source = java.nio.file.Files.newInputStream(stdlib)) {
             call(LuaCompiler.loadis(source, "stdlib.lua", environment));
         }
+        // Native Lua provides this separately from Kahlua's random object.
+        environment.rawset("ZombRandBetween", (JavaFunction) (frame, count) -> {
+            if (count != 2 || !(frame.get(0) instanceof Double minimum) || !(frame.get(1) instanceof Double maximum)
+                    || !Double.isFinite(minimum) || !Double.isFinite(maximum)) {
+                throw new IllegalArgumentException("Expected two finite random bounds");
+            }
+            long low = minimum.longValue(), high = maximum.longValue();
+            return frame.push((double) (low < high ? random.nextLong(low, high) : low));
+        });
         environment.rawset("require", (JavaFunction) (frame, count) -> {
             if (count != 1 || !(frame.get(0) instanceof String module)) {
                 throw new IllegalArgumentException("Expected bundled Lua module name");

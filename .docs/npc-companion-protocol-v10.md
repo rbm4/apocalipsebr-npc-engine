@@ -58,7 +58,7 @@ The first ActorAcquire after content validation fixes the control mode for that 
 
 ## A-Life observations
 
-An A-Life engine uses message 30 (`ObserveExchange`) in place of the regular zombie exchange. It sends the same zombie movement report. Message 31 (`ObserveResult`) echoes the request, sequence and lease generation through the existing frame header. Its payload is an observation version byte (2), a presence byte (0 unavailable, 1 present), the snapshot when present, and the ordinary complete zombie result, including its actor ID. Legacy gameplay clients retain the original zombie exchange. Deploy the matching engine and agent for gait support. The engine can still read version 1 observations as idle or walking.
+An A-Life engine uses message 30 (`ObserveExchange`) in place of the regular zombie exchange. It sends the same zombie movement report. Message 31 (`ObserveResult`) echoes the request, sequence and lease generation through the existing frame header. Its payload is an observation version byte (3), a presence byte (0 unavailable, 1 present), the snapshot when present, and the ordinary complete zombie result, including its actor ID. Legacy gameplay clients retain the original zombie exchange. Deploy the matching engine and agent for named follow. The engine can still read versions 1 and 2 for movement and zombie perception.
 
 | Snapshot field | Encoding |
 | --- | --- |
@@ -68,7 +68,7 @@ An A-Life engine uses message 30 (`ObserveExchange`) in place of the regular zom
 | Wounds | Counts of wounded and bleeding body parts, each an unsigned byte |
 | Contacts | Unsigned byte count up to 16, followed by contacts in nearest-first order |
 
-A contact contains a kind byte, a signed 16-bit online ID, a signed 32-bit native instance ID, and three position floats. Kinds are 0 player, 1 server zombie, 2 ordinary-client zombie, 3 this lease's zombie and 4 another companion lease's zombie. The server scans the streamed same-floor area out to five tiles and applies native line-of-sight checks. Contact identity combines entity type, online ID and native instance ID. Contact ownership is informational. The zombie grant list still controls simulation separately.
+A contact contains a kind byte, a signed 16-bit online ID, a signed 32-bit native instance ID, and three position floats. Kinds are 0 player, 1 server zombie, 2 ordinary-client zombie, 3 this lease's zombie and 4 another companion lease's zombie. In version 3, a player contact adds the server username as modified UTF with at most 68 UTF-16 code units. The server scans the streamed same-floor area out to five tiles and applies native line-of-sight checks. Contact identity combines entity type, online ID and native instance ID. Follow resolves the operator's requested username from those observations. Zombie grants continue to control simulation.
 
 The native session owner applies replies for its current actor and generation. The Lua bridge supplies the generation as a string and observation age in milliseconds, measured from sending the request to account for time spent waiting on the server. It treats observations aged 1,250 ms or more and absent snapshots as unavailable. A fresh, complete empty result clears the visible threat. Incomplete coverage with no visible zombie does not start a new decision. Movement cancellation discards the superseded deferred sample and waits for the stationary confirmation before publishing replacement route movement.
 

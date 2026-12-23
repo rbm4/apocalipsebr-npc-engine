@@ -1405,8 +1405,11 @@ local function decideInternal(actor, shell, now)
         local okHelp, helped = pcall(helpDrive.evaluate, actor, shell, moduleContext)
         if okHelp and helped ~= nil then return helped end
     end
-    local moduleState = Modules.evaluate("decision", actor, shell, moduleContext)
-    if moduleState ~= nil then return moduleState end
+    local moduleState, moduleId = Modules.evaluate("decision", actor, shell, moduleContext)
+    if moduleState ~= nil then
+        moduleState.module = moduleId
+        return moduleState
+    end
 
     local lead = Perception.lastKnownFor(actor, now)
     if lead ~= nil and lead.fromAlertness == true then lead = Decisions.leashedLead(actor, shell, lead) end
@@ -2549,6 +2552,20 @@ function Decisions.leaderRetarget(actor, shell, state, now)
     return moved
 end
 
+local function resetDirectOrder(uid, generation)
+    Scavenging.cancelActor(uid, generation, "player_order_changed")
+    Ledger.cancelActor(uid, generation, "player_order_changed")
+    Decisions.states[uid] = { kind = "idle", intent = "order_changed", cooldownUntilMs = 0 }
+end
+
+function Decisions.clearDirectOrder(uid, generation)
+    local actor = Registry.read(uid)
+    if actor == nil or actor.lifecycle ~= "active" or actor.generation ~= generation then return false end
+    resetDirectOrder(uid, generation)
+    Decisions.orders[uid] = nil
+    return true
+end
+
 function Decisions.setOrder(uid, generation, order)
     local actor = Registry.read(uid)
     if actor == nil or actor.lifecycle ~= "active" or actor.generation ~= generation then
@@ -2574,9 +2591,7 @@ function Decisions.setOrder(uid, generation, order)
         previous.anchor, previous.untilMs = order.anchor, tonumber(order.untilMs)
         return true
     end
-    Scavenging.cancelActor(uid, generation, "player_order_changed")
-    Ledger.cancelActor(uid, generation, "player_order_changed")
-    Decisions.states[uid] = { kind = "idle", intent = "order_changed", cooldownUntilMs = 0 }
+    resetDirectOrder(uid, generation)
     Decisions.orders[uid] = {
         kind = order.kind,
         player = order.player,

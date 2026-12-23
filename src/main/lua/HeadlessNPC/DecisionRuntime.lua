@@ -4,12 +4,29 @@ local Decisions = require "ProjectALife/Decisions/ALifeDecisionLoop"
 local Registry = ProjectALife.ActorRegistry
 local Watchdog = ProjectALife.Watchdog
 local Ledger = ProjectALife.ActionLedger
+local Profiles = ProjectALife.BehaviorProfiles
+
+-- The isolated player host can roam and retreat. Combat, scavenging and group
+-- doctrines require authority ports that this runtime has not installed.
+local roamOverlays = {}
+for id, enabled in pairs(Profiles.get("patrol").overlays) do roamOverlays[id] = enabled end
+roamOverlays.patrolAnchor = nil
+assert(Profiles.register({id="roam", label="Roam", summary="Roams near its home and retreats from threats.",
+    mode="roam", roamWhenIdle=true, overlays=roamOverlays}))
 
 return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
     local observation = {x = x, y = y, z = z, health = 1, endurance = 1, now = 0,
         worldHours = worldHours or 0, month = month, nights = nights or 0, hour = hour or 0, alive = true}
     local threat, contacts = nil, {}
     local currentObservation, observationAgeMs
+    local followName, leaderIdentity
+    local nextFollowRetarget = 0
+    local leader = {
+        getX = function(self) return self.x end,
+        getY = function(self) return self.y end,
+        getZ = function(self) return self.z end,
+        isDead = function(self) return not self.visible end,
+    }
     local data, variables = {ProjectALifeUID = uid, ProjectALifeMaximumHealth = 1}, {}
     local shell = {
         getX = function() return observation.x end,
@@ -96,6 +113,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             return kind == "zombie" and candidate ~= nil and candidate.visible == true
         end,
         movement = {nowMs = now, begin = begin, cancelPath = callbacks.cancel},
+        programs = {roamLegTiles = 9, roamLegSpreadTiles = 4, roamTetherTiles = 16, loadedAt = callbacks.loadedAt},
         perception = {findThreat = function()
             if currentObservation == nil or threat == nil or not threat.visible then return nil end
             local dx, dy = threat.x - observation.x, threat.y - observation.y
@@ -137,6 +155,46 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         end
         contacts = nextContacts
     end
+
+    local function setOrder(kind, anchor, untilMs, player)
+        return Decisions.setOrder(uid, record.generation,
+            {kind=kind, anchor=anchor, untilMs=untilMs, player=player, quiet=true})
+    end
+
+    local function refreshFollow(sample)
+        if followName == nil then return end
+        local state = Decisions.states[uid]
+        if state ~= nil and state.kind == "retreat" then return end
+        local seen
+        if sample ~= nil then
+            for _, contact in ipairs(sample.contacts) do
+                if not contact.zombie and contact.playerKey == followName and contact.z == observation.z then
+                    seen = contact
+                    break
+                end
+            end
+        end
+        if seen == nil then
+            if leader.visible then
+                leader.visible, leaderIdentity = false, nil
+                setOrder("hold", {x=observation.x,y=observation.y,z=observation.z})
+            end
+            return
+        end
+        leader.x, leader.y, leader.z, leader.visible = seen.x, seen.y, seen.z, true
+        local changed = leaderIdentity ~= seen.identity
+        if not changed and state ~= nil and state.intent == "follow" and now() >= nextFollowRetarget then
+            local goal = Decisions.followTarget(shell, seen)
+            local previous = state.action and state.action.target
+            changed = previous ~= nil and (goal.close == true
+                or (goal.x - previous.x)^2 + (goal.y - previous.y)^2 >= 2.25)
+        end
+        if changed then
+            leaderIdentity = seen.identity
+            nextFollowRetarget = now() + 500
+            setOrder("follow", nil, nil, leader)
+        end
+    end
     return {
         tick = function(ms, sample, ageMs, worldHours, month, nights, hour)
             observation.now = ms
@@ -148,7 +206,10 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             local previous = currentObservation
             currentObservation, observationAgeMs = sample, ageMs
             data.ProjectALifeSneakActive = sample ~= nil and sample.gait == "sneak" or nil
-            if sample == nil then return nil end
+            if sample == nil then
+                refreshFollow(nil)
+                return nil
+            end
             observation.x, observation.y, observation.z = sample.x, sample.y, sample.z
             observation.health, observation.endurance, observation.alive = sample.health, sample.endurance, sample.alive
             if not sample.alive or sample.asleep or sample.onFloor or sample.z ~= z then
@@ -156,7 +217,8 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
                 return nil
             end
             if sample ~= previous then applyContacts(sample) end
-            if not sample.complete and threat == nil then return nil end
+            refreshFollow(sample)
+            if not sample.complete and threat == nil and followName == nil then return nil end
             Decisions.tick(1)
             if ProjectALife.ModuleRegistry.lastError ~= nil then error(ProjectALife.ModuleRegistry.lastError) end
             return Decisions.states[uid]
@@ -167,8 +229,30 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             Decisions.forget(uid, record.generation, "headless_close")
             Watchdog.unbind(uid, record.generation, "headless_close")
         end,
-        order = function(kind, anchor, untilMs)
-            return Decisions.setOrder(uid, record.generation, {kind=kind, anchor=anchor, untilMs=untilMs, quiet=true})
+        profile = function(id, anchor)
+            if (id ~= "patrol" and id ~= "roam") or Profiles.get(id) == nil then return false end
+            local current = Registry.read(uid)
+            return Registry.update(uid, current.revision, function(actor)
+                actor.memory.behaviorProfile = id
+                actor.memory.home = anchor or {x=x,y=y,z=z}
+                actor.memory.travelLeg = nil
+            end) ~= nil
+        end,
+        order = function(kind, anchor, untilMs, playerKey)
+            followName, leaderIdentity, leader.visible = nil, nil, false
+            if kind == "resume" then return Decisions.clearDirectOrder(uid, record.generation) end
+            if kind == "follow" then
+                if type(playerKey) ~= "string" or playerKey == "" then return false end
+                followName = playerKey
+                return setOrder("hold", {x=observation.x,y=observation.y,z=observation.z})
+            end
+            return setOrder(kind, anchor, untilMs)
+        end,
+        status = function()
+            local state, order = Decisions.states[uid], Decisions.orders[uid]
+            return {active=order and order.kind or "auto", module=state and state.module or "none",
+                kind=state and state.kind or "idle", intent=state and state.intent or "idle",
+                action=state and state.action and state.action.status or "none"}
         end,
     }
 end

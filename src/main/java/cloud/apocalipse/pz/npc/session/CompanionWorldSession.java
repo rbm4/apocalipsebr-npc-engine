@@ -7,6 +7,7 @@ import cloud.apocalipse.pz.companion.ActionWire;
 import se.krka.kahlua.vm.JavaFunction;
 import cloud.apocalipse.pz.companion.ZombieWire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.CompanionBehavior;
+import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.Companion;
 import cloud.apocalipse.pz.npc.transport.MovementTransport;
 import cloud.apocalipse.pz.npc.world.WorldBootstrap;
 import cloud.apocalipse.pz.npc.world.WorldStream;
@@ -40,6 +41,7 @@ public final class CompanionWorldSession implements AutoCloseable {
     private GameplaySession gameplay;
     private CompanionBrain brain;
     private ALifeBrain alifeBrain;
+    private ALifeControl alifeControl;
     private CoexistenceSession coexistence;
     private long ticks;
     private volatile ModWire.Command pendingMod;
@@ -96,7 +98,8 @@ public final class CompanionWorldSession implements AutoCloseable {
     public boolean ready() { return localActor != null; }
     public long sweepStarted() { return sweepStarted; }
 
-    public void startCycles(boolean gameplayEnabled, CompanionBehavior behavior) throws IOException {
+    public void startCycles(boolean gameplayEnabled, Companion config) throws IOException {
+        var behavior = config.behavior();
         if (gameplayEnabled) {
             localActor.enableCompanionLocomotion(behavior == CompanionBehavior.ALIFE);
             if (behavior == CompanionBehavior.DOOR_PROBE) {
@@ -104,6 +107,7 @@ public final class CompanionWorldSession implements AutoCloseable {
             } else if (behavior == CompanionBehavior.ALIFE) {
                 localActor.enableRouteDoors(world::hasObjectBaseline);
                 alifeBrain = new ALifeBrain(localActor);
+                alifeControl = new ALifeControl(alifeBrain, config, generation);
             } else {
                 brain = new CompanionBrain(localActor);
             }
@@ -132,6 +136,7 @@ public final class CompanionWorldSession implements AutoCloseable {
         MovementTransport movement = update -> queueMovement(movementSample(update));
         if (pendingDoor == null) {
             if (alifeBrain != null) {
+                alifeControl.tick();
                 alifeBrain.tick(movement, update -> {
                     // Replace speculative movement from the cancelled route. Wait for the stop to
                     // settle before publishing any samples from its replacement.
@@ -338,6 +343,7 @@ public final class CompanionWorldSession implements AutoCloseable {
         try {
             try {
                 if (brain != null) brain.close();
+                if (alifeControl != null) alifeControl.close();
                 if (alifeBrain != null) alifeBrain.close();
                 if (gameplay != null) gameplay.close();
             } finally {

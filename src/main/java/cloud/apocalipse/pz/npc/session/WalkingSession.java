@@ -433,6 +433,11 @@ final class WalkingSession implements AutoCloseable {
         return cell.getGridSquare(tile.x(), tile.y(), actor.getZi());
     }
 
+    boolean walkablePosition(double x, double y, double z) {
+        return Double.isFinite(x) && Double.isFinite(y) && z == actor.getZi()
+                && walkable(cell.getGridSquare((int) Math.floor(x), (int) Math.floor(y), actor.getZi()));
+    }
+
     private static boolean walkable(IsoGridSquare square) {
         return square != null && square.TreatAsSolidFloor() && !square.isSolid() && !square.isSolidTrans() && !square.HasStairs();
     }

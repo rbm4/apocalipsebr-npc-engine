@@ -60,6 +60,7 @@ class CompanionServerIT {
     private boolean threatFixture;
     private boolean routeDoorFixture;
     private boolean gaitFixture;
+    private boolean orderFixture;
     private String fixturePostgres;
     private final String fixtureUsername = "fixturebot" + UUID.randomUUID().toString().substring(0, 8);
 
@@ -319,6 +320,71 @@ class CompanionServerIT {
                     assertTrue(trace.subList(confirmation + 1, trace.size()).stream().anyMatch(line -> line.startsWith(accepted)));
                     assertEquals(1, Files.readAllLines(run.resolve("server.log")).stream().filter(line -> line.contains(opened)).count());
                 }
+            }
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    @Test
+    void bundledALifeAcceptsLocalOrdersAndRestoresProfileAndAnchor() throws Exception {
+        orderFixture = true;
+        prepare();
+        org.junit.jupiter.api.Assumptions.assumeFalse(steam, "The follow leader uses non-Steam RakNet");
+        try (var server = server("server", firstKey, secondKey, true, "11416,6874,0");
+             var ingress = awaitIngress(server)) {
+            server.command("adduser fixtureleader " + password);
+            server.await("User fixtureleader created", SESSION);
+            String ready = "NPC_EVENT ALIFE_CONTROL_READY ";
+            String applied = "NPC_EVENT ALIFE_CONTROL_APPLIED ";
+            String status = "NPC_EVENT ALIFE_CONTROL_STATUS ";
+            String firstGeneration;
+            try (var host = bot("ordered", firstKey, "engine", 180, LOOPBACK, "alife")) {
+                firstGeneration = host.awaitEventLine(ready, SESSION).substring(ready.length());
+                host.await("NPC_EVENT ALIFE_STATE movement patrol", SESSION);
+                host.await("NPC_EVENT ALIFE_GAIT_ACCEPTED ", SESSION);
+                host.command("hold");
+                host.await(applied + firstGeneration + " hold", SESSION);
+                host.await("NPC_EVENT ALIFE_STATE idle hold_position", SESSION);
+                host.await(" IDLE 0.0", SESSION);
+                host.command("profile manhunt");
+                host.await("NPC_EVENT ALIFE_CONTROL_REJECTED invalid_command", SESSION);
+                host.command("patrol 11419,6878,0");
+                host.await(applied + firstGeneration + " patrol", SESSION);
+                host.awaitCount("NPC_EVENT ALIFE_STATE movement patrol", 2, SESSION);
+                host.command("status");
+                host.await(status + firstGeneration + " profile=patrol order=patrol active=patrol module=orders", SESSION);
+                host.command("profile roam");
+                host.await(applied + firstGeneration + " profile", SESSION);
+                host.command("resume");
+                host.await(applied + firstGeneration + " resume", SESSION);
+                host.command("status");
+                host.await(status + firstGeneration + " profile=roam order=resume active=auto", SESSION);
+                host.command("hold");
+                host.awaitCount(applied + firstGeneration + " hold", 2, SESSION);
+                host.abort();
+            }
+            server.await("NPC_COMPANION_ACTOR_RELEASED keyId=fixture-one", SESSION);
+            try (var host = bot("restored-orders", firstKey, "engine", 180, LOOPBACK, "alife")) {
+                String generation = host.awaitEventLine(ready, SESSION).substring(ready.length());
+                assertNotEquals(firstGeneration, generation);
+                host.await(status + generation + " profile=roam order=hold active=hold", SESSION);
+                assertTrue(host.has("anchor=11419,6878,0"));
+                host.await("NPC_EVENT ALIFE_STATE idle hold_position", SESSION);
+                host.command("follow fixtureleader");
+                host.await(applied + generation + " follow", SESSION);
+                try (var leader = ordinaryBot("follow-leader", "join", 120, "fixtureleader")) {
+                    leader.awaitAdmission(SESSION);
+                    host.await("NPC_EVENT ALIFE_STATE movement follow", SESSION);
+                    host.command("status");
+                    host.await(status + generation + " profile=roam order=follow active=follow module=orders", SESSION);
+                    host.await("NPC_EVENT COMPANION_MOVEMENT_ACCEPTED ", SESSION);
+                    leader.abort();
+                }
+                host.awaitCount("NPC_EVENT ALIFE_STATE idle hold_position", 2, SESSION);
+                host.command("status");
+                host.await(status + generation + " profile=roam order=follow active=hold", SESSION);
+                host.abort();
             }
             server.command("quit");
             assertEquals(0, server.exit(SESSION));
@@ -872,7 +938,7 @@ class CompanionServerIT {
         if (cycleFixture) installCycleMod(serverLua);
         if (threatFixture) installThreatMod(serverLua);
         if (routeDoorFixture) installRouteDoorMod(serverLua);
-        if (threatFixture || gaitFixture) {
+        if (threatFixture || gaitFixture || orderFixture) {
             Files.writeString(settings.resolve("npc-bridge-fixture_SandboxVars.lua"),
                     "SandboxVars = {VERSION = 6, Zombies = 4, ZombieConfig = {PopulationMultiplier = 0, "
                             + "PopulationStartMultiplier = 0, PopulationPeakMultiplier = 0}}\n");
@@ -1124,10 +1190,12 @@ class CompanionServerIT {
         command.addAll(List.of("-Djavax.net.ssl.trustStore=" + store("client-trust"),
                 "-Djavax.net.ssl.trustStorePassword=" + password, "-cp", botJar + SEP + gameJar, "cloud.apocalipse.pz.npc.Main"));
         if (!action.isEmpty()) command.add(action);
-        return child(name, command, Map.of("NPC_TRANSPORT", "companion", "NPC_HOST", hostname,
+        var environment = new java.util.HashMap<>(Map.of("NPC_TRANSPORT", "companion", "NPC_HOST", hostname,
                 "NPC_PORT", Integer.toString(bridgePort), "NPC_HOLD_SECONDS", Integer.toString(hold),
                 "NPC_COMPANION_API_KEY", credential(key), "NPC_CACHE_DIR", run.resolve("companion-content-cache").toString(),
                 "NPC_COMPANION_BEHAVIOR", behavior));
+        if (orderFixture) environment.put("NPC_ALIFE_CONSOLE", "true");
+        return child(name, command, environment);
     }
 
     private ArrayList<String> javaCommand(String heap) {

@@ -97,6 +97,45 @@ class ALifeLuaTest {
                 """, "policy-gaits-test"));
     }
 
+    @Test void directFollowRetargetsAndHoldsWhenLeaderIsLost() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local goal, cancellations = nil, 0
+                local brain = create("bot", 100, 100, 0, {
+                    start = function(x,y,z) goal={x=x,y=y,z=z}; return true end,
+                    status = function() return "running" end,
+                    cancel = function() cancellations=cancellations+1; return true end,
+                })
+                local anchor = {x=110,y=110,z=0}
+                assert(brain.profile("roam", anchor))
+                assert(ProjectALife.ActorRegistry.read("bot").memory.home.x == 110)
+                assert(not brain.profile("manhunt", anchor))
+                assert(brain.order("patrol", anchor))
+                assert(brain.tick(1000, observed(100,100,0,0.8), 5).intent == "patrol")
+                assert(goal.x >= 104 and goal.x <= 116 and goal.y >= 104 and goal.y <= 116)
+                assert(brain.order("follow", nil, nil, "leader"))
+                assert(brain.tick(2000, observed(100,100,0,0.8), 5).intent == "hold_position")
+                local leader = {identity="p:4:101", id=4, playerKey="leader", x=104,y=100,z=0}
+                local sample = observed(100,100,0,0.8,{leader})
+                assert(brain.tick(2100, sample, 5).intent == "follow")
+                assert(goal.x > 100 and goal.x < 104 and brain.status().module == "orders")
+                leader.x = 106
+                sample = observed(102,100,0,0.8,{leader})
+                local state = brain.tick(2800, sample, 5)
+                assert(state.intent == "follow" and goal.x > 104)
+                assert(brain.tick(3000, observed(103,100,0,0.8), 5).intent == "hold_position")
+                assert(cancellations == 3 and brain.status().active == "hold")
+                assert(brain.order("resume"))
+                assert(brain.status().active == "auto")
+                assert(brain.tick(4000, observed(103,100,0,0.8), 5).kind == "movement")
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "follow-and-profile-test"));
+    }
+
     @Test void fullLoopCancelsOrdersAndSettlesFailedRoutes() throws Exception {
         var lua = runtime();
         captureProtectedErrors(lua);

@@ -31,8 +31,7 @@ final class ALifeBrain implements AutoCloseable {
     private Wire.Gait requestedGait = Wire.Gait.WALK;
     private KahluaTable observation;
     private long observationSentAt;
-    private KahluaTable needs;
-    private long needsSentAt;
+    private final ALifeNeedsCache needs = new ALifeNeedsCache();
     private boolean hasObservationTimestamp;
     private String contactIdentity;
     private String routeStatus = "idle";
@@ -238,16 +237,14 @@ final class ALifeBrain implements AutoCloseable {
         observation = null;
         if (snapshot == null) return;
         if (!snapshot.alive()) {
-            needs = null;
-            needsSentAt = 0;
+            needs.clear();
         } else if (needsSnapshot != null) {
             KahluaTable sample = lua.table();
             sample.rawset("hunger", (double) needsSnapshot.hunger());
             sample.rawset("thirst", (double) needsSnapshot.thirst());
             sample.rawset("fatigue", (double) needsSnapshot.fatigue());
             sample.rawset("stress", (double) needsSnapshot.stress());
-            needs = sample;
-            needsSentAt = sentAt;
+            needs.accept(sample, sentAt);
         }
         var sample = lua.table();
         sample.rawset("generation", generation);
@@ -309,9 +306,7 @@ final class ALifeBrain implements AutoCloseable {
             long now = System.nanoTime();
             double age = (now - observationSentAt) / 1_000_000.0;
             var fresh = age < ObservationWire.MAX_AGE_MS ? observation : null;
-            long needsAge = now - needsSentAt;
-            var freshNeeds = fresh != null && Boolean.TRUE.equals(fresh.rawget("alive"))
-                    && needs != null && needsAge >= 0 && needsAge < 3_000_000_000L ? needs : null;
+            KahluaTable freshNeeds = needs.fresh(now, fresh != null && Boolean.TRUE.equals(fresh.rawget("alive")));
             var clock = GameTime.getInstance();
             Object result = lua.call(runtime.rawget("tick"), (now - started) / 1_000_000.0, fresh,
                     fresh == null ? null : age, clock.getWorldAgeHours(), (double) clock.getMonth(),

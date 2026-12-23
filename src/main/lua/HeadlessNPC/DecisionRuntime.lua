@@ -1,5 +1,7 @@
 -- The actual upstream scheduler runs on a single admitted actor. Physical operations
 -- cross the companion actuator boundary; this facade represents observed player state.
+require "ProjectALife/Companions/ALifeCompanionNeeds"
+local Needs = ProjectALife.CompanionNeeds
 local Decisions = require "ProjectALife/Decisions/ALifeDecisionLoop"
 local Registry = ProjectALife.ActorRegistry
 local Watchdog = ProjectALife.Watchdog
@@ -19,6 +21,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         worldHours = worldHours or 0, month = month, nights = nights or 0, hour = hour or 0, alive = true}
     local threat, contacts = nil, {}
     local currentObservation, observationAgeMs
+    local needWish
     local followName, leaderIdentity
     local nextFollowRetarget = 0
     local leader = {
@@ -221,7 +224,8 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         end
     end
     return {
-        tick = function(ms, sample, ageMs, worldHours, month, nights, hour)
+        tick = function(ms, sample, ageMs, worldHours, month, nights, hour, needs)
+            needWish = nil
             observation.now = ms
             observation.worldHours = worldHours or observation.worldHours
             observation.month = month or observation.month
@@ -244,6 +248,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
                 if callbacks.status() == "running" then callbacks.cancel() end
                 return nil
             end
+            needWish = Needs.needWish(needs)
             if sample ~= previous then applyContacts(sample) end
             refreshFollow(sample)
             if not sample.complete and threat == nil and followName == nil then return nil end
@@ -280,7 +285,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             local state, order = Decisions.states[uid], Decisions.orders[uid]
             return {active=order and order.kind or "auto", module=state and state.module or "none",
                 kind=state and state.kind or "idle", intent=state and state.intent or "idle",
-                action=state and state.action and state.action.status or "none"}
+                action=state and state.action and state.action.status or "none", needWish=needWish}
         end,
     }
 end

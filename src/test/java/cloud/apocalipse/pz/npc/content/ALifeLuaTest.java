@@ -38,6 +38,31 @@ class ALifeLuaTest {
                 """, "full-decision-loop-test"));
     }
 
+    @Test void readOnlyNeedsWishClearsOnMissingSampleWithoutStoppingDecisions() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local status, starts = "idle", 0
+                local brain = create("needs-bot", 100, 100, 0, {
+                    start = function() status="running"; starts=starts+1; return true end,
+                    status = function() return status end,
+                    cancel = function() status="failed"; return true end,
+                })
+                local incomplete = observed(100,100,0,0.8)
+                incomplete.complete = false
+                assert(brain.tick(1000,incomplete,5,2.2,6,0,9,
+                    {hunger=10,thirst=60,fatigue=10,stress=0}) == nil)
+                assert(brain.status().needWish == "drink")
+                local state = brain.tick(1100,observed(100,100,0,0.8),5,2.2,6,0,9,nil)
+                assert(state ~= nil and state.kind == "movement" and starts == 1)
+                assert(brain.status().needWish == nil)
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "read-only-needs-wish-test"));
+    }
+
     @Test void observedThreatInterruptsPatrolAndUsesUpstreamRetreat() throws Exception {
         var lua = runtime();
         captureProtectedErrors(lua);

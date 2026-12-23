@@ -31,6 +31,9 @@ final class ALifeBrain implements AutoCloseable {
     private Wire.Gait requestedGait = Wire.Gait.WALK;
     private KahluaTable observation;
     private long observationSentAt;
+    private KahluaTable needs;
+    private long needsSentAt;
+    private boolean hasObservationTimestamp;
     private String contactIdentity;
     private String routeStatus = "idle";
     private String lastState = "";
@@ -224,10 +227,28 @@ final class ALifeBrain implements AutoCloseable {
         LoginSession.event(resumed ? "ALIFE_DOOR_COMPLETED" : "ALIFE_DOOR_FAILED", Long.toString(request.operation()));
     }
 
-    void observe(ObservationWire.Snapshot snapshot, String generation, long sentAt) {
+    void observe(ObservationWire.Snapshot snapshot, ObservationWire.Needs needsSnapshot,
+                 String generation, long sentAt) {
+        long now = System.nanoTime();
+        long age = now - sentAt;
+        if (age < 0 || age >= ObservationWire.MAX_AGE_MS * 1_000_000L
+                || hasObservationTimestamp && sentAt <= observationSentAt) return;
+        hasObservationTimestamp = true;
         observationSentAt = sentAt;
         observation = null;
-        if (snapshot == null || System.nanoTime() - sentAt >= ObservationWire.MAX_AGE_MS * 1_000_000L) return;
+        if (snapshot == null) return;
+        if (!snapshot.alive()) {
+            needs = null;
+            needsSentAt = 0;
+        } else if (needsSnapshot != null) {
+            KahluaTable sample = lua.table();
+            sample.rawset("hunger", (double) needsSnapshot.hunger());
+            sample.rawset("thirst", (double) needsSnapshot.thirst());
+            sample.rawset("fatigue", (double) needsSnapshot.fatigue());
+            sample.rawset("stress", (double) needsSnapshot.stress());
+            needs = sample;
+            needsSentAt = sentAt;
+        }
         var sample = lua.table();
         sample.rawset("generation", generation);
         sample.rawset("x", (double) snapshot.x());
@@ -288,10 +309,13 @@ final class ALifeBrain implements AutoCloseable {
             long now = System.nanoTime();
             double age = (now - observationSentAt) / 1_000_000.0;
             var fresh = age < ObservationWire.MAX_AGE_MS ? observation : null;
+            long needsAge = now - needsSentAt;
+            var freshNeeds = fresh != null && Boolean.TRUE.equals(fresh.rawget("alive"))
+                    && needs != null && needsAge >= 0 && needsAge < 3_000_000_000L ? needs : null;
             var clock = GameTime.getInstance();
             Object result = lua.call(runtime.rawget("tick"), (now - started) / 1_000_000.0, fresh,
                     fresh == null ? null : age, clock.getWorldAgeHours(), (double) clock.getMonth(),
-                    (double) clock.getNightsSurvived(), (double) clock.getTimeOfDay());
+                    (double) clock.getNightsSurvived(), (double) clock.getTimeOfDay(), freshNeeds);
             if (fresh != null) {
                 String vitals = fresh.rawget("health") + " " + fresh.rawget("woundedParts") + " " + fresh.rawget("bleedingParts");
                 if (!vitals.equals(lastVitals)) {

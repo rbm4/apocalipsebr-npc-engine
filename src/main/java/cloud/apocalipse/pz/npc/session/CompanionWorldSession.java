@@ -168,7 +168,7 @@ public final class CompanionWorldSession implements AutoCloseable {
             throw new IOException("Companion observation belongs to another actor lease");
         }
         applyZombies(result.zombies(), sentAt);
-        alifeBrain.observe(result.snapshot(), Long.toString(generation), sentAt);
+        alifeBrain.observe(result.snapshot(), result.needs(), Long.toString(generation), sentAt);
     }
 
     private Wire.MovementRequest movementSample(PlayerPacket update) {

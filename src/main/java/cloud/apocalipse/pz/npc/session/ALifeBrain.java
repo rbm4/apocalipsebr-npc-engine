@@ -24,6 +24,10 @@ final class ALifeBrain implements AutoCloseable {
     private final int floor;
     private boolean routeActive;
     private boolean stopRequested;
+    private Double requestedFacing;
+    private Double pendingFacingConfirmation;
+    private long lastFacingSentAt;
+    private String lastVitals;
     private Wire.Gait requestedGait = Wire.Gait.WALK;
     private KahluaTable observation;
     private long observationSentAt;
@@ -46,6 +50,8 @@ final class ALifeBrain implements AutoCloseable {
         callbacks.rawset("setPace", (JavaFunction) (frame, count) ->
                 frame.push(count == 1 && frame.get(0) instanceof String pace && setPace(pace)));
         callbacks.rawset("status", (JavaFunction) (frame, count) -> frame.push(routeStatus));
+        callbacks.rawset("face", (JavaFunction) (frame, count) -> frame.push(count == 2
+                && frame.get(0) instanceof Double x && frame.get(1) instanceof Double y && face(x, y)));
         callbacks.rawset("cancel", (JavaFunction) (frame, count) -> {
             cancel();
             return frame.push(true);
@@ -136,6 +142,12 @@ final class ALifeBrain implements AutoCloseable {
         return true;
     }
 
+    private boolean face(double x, double y) {
+        if (!Double.isFinite(x) || !Double.isFinite(y) || Math.hypot(x, y) < 0.001 || walking.moving()) return false;
+        requestedFacing = Math.atan2(y, x);
+        return true;
+    }
+
     private KahluaTable retreatTarget(double x, double y, double threatX, double threatY) {
         if (walking.moving()) return null;
         var actor = walking.actor();
@@ -223,6 +235,7 @@ final class ALifeBrain implements AutoCloseable {
         sample.rawset("z", (double) snapshot.z());
         sample.rawset("health", (double) snapshot.health());
         sample.rawset("endurance", (double) snapshot.endurance());
+        if (Float.isFinite(snapshot.direction())) sample.rawset("direction", (double) snapshot.direction());
         sample.rawset("alive", snapshot.alive());
         sample.rawset("asleep", snapshot.asleep());
         sample.rawset("onFloor", snapshot.onFloor());
@@ -243,6 +256,8 @@ final class ALifeBrain implements AutoCloseable {
             view.rawset("x", (double) contact.x());
             view.rawset("y", (double) contact.y());
             view.rawset("z", (double) contact.z());
+            if (Float.isFinite(contact.direction())) view.rawset("direction", (double) contact.direction());
+            view.rawset("targetingActor", contact.targetingActor());
             contacts.rawset((double) index++, view);
             if (closest == null && contact.zombie()) closest = contact;
         }
@@ -260,6 +275,7 @@ final class ALifeBrain implements AutoCloseable {
 
     void tick(MovementTransport transport, MovementTransport stop, boolean awaitingStop, boolean movementConfirmed) throws IOException {
         var actor = walking.actor();
+        requestedFacing = null;
         if (actor.getZi() != floor || actor.getCurrentSquare() == null) {
             cancel();
         } else {
@@ -276,12 +292,38 @@ final class ALifeBrain implements AutoCloseable {
             Object result = lua.call(runtime.rawget("tick"), (now - started) / 1_000_000.0, fresh,
                     fresh == null ? null : age, clock.getWorldAgeHours(), (double) clock.getMonth(),
                     (double) clock.getNightsSurvived(), (double) clock.getTimeOfDay());
+            if (fresh != null) {
+                String vitals = fresh.rawget("health") + " " + fresh.rawget("woundedParts") + " " + fresh.rawget("bleedingParts");
+                if (!vitals.equals(lastVitals)) {
+                    LoginSession.event("ALIFE_VITALS", vitals);
+                    lastVitals = vitals;
+                }
+                if (pendingFacingConfirmation != null && fresh.rawget("direction") instanceof Double direction
+                        && Math.abs(Math.IEEEremainder(direction - pendingFacingConfirmation, 2 * Math.PI)) < 0.02) {
+                    LoginSession.event("ALIFE_FACE_CONFIRMED", Double.toString(direction));
+                    pendingFacingConfirmation = null;
+                }
+            }
             if (result instanceof KahluaTable state) {
                 String decision = state.rawget("kind") + " " + state.rawget("intent");
                 if (!decision.equals(lastState)) {
                     lastState = decision;
                     LoginSession.event("ALIFE_STATE", decision);
                 }
+            }
+        }
+        // Facing is a stationary movement sample. Never replace an in-flight route or a stop.
+        if (requestedFacing != null && !walking.moving() && movementConfirmed && !awaitingStop && !stopRequested
+                && observationSentAt > lastFacingSentAt
+                && observation != null && Boolean.TRUE.equals(observation.rawget("alive"))
+                && !Boolean.TRUE.equals(observation.rawget("onFloor")) && !Boolean.TRUE.equals(observation.rawget("asleep"))) {
+            double direction = observation.rawget("direction") instanceof Double value ? value : actor.getDirectionAngleRadians();
+            if (Math.abs(Math.IEEEremainder(requestedFacing - direction, 2 * Math.PI)) > 0.02) {
+                actor.setTargetAndCurrentDirection((float) Math.cos(requestedFacing), (float) Math.sin(requestedFacing));
+                walking.publishStationary(transport);
+                pendingFacingConfirmation = requestedFacing;
+                lastFacingSentAt = System.nanoTime();
+                LoginSession.event("ALIFE_FACE_REQUEST", Double.toString(requestedFacing));
             }
         }
         if (stopRequested) {

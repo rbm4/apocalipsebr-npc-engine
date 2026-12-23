@@ -222,7 +222,8 @@ function Combat.setPosture(actor, shell, threatened, suppliedNow)
         pcall(function()
             local current = shell:getModData()
             current.ProjectALifeAimAtX, current.ProjectALifeAimAtY = nil, nil
-            if shell:isAiming() then shell:setIsAiming(false) end
+            if type(shell.isAiming) == "function" and type(shell.setIsAiming) == "function"
+                    and shell:isAiming() then shell:setIsAiming(false) end
         end)
         pcall(Animations.setCombatHold, shell, false)
     end

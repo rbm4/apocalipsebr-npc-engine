@@ -764,6 +764,7 @@ function Combat.backStepPoint(shell, target, step)
 end
 
 function Combat.footZombies(shell, radius)
+    if type(Combat.adapters.footZombies) == "function" then return Combat.adapters.footZombies(shell, radius) end
     if Combat.gridOn() then
         local listed = Combat.gridZombies(shell, radius)
         if listed ~= nil then return listed end

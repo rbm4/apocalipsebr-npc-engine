@@ -797,6 +797,7 @@ end
 
 local function visible(shell, candidate, reserve)
     if shell == nil or candidate == nil then return false end
+    if type(Perception.adapters.visible) == "function" then return Perception.adapters.visible(shell, candidate) == true end
     local now = type(getTimestampMs) == "function" and getTimestampMs()
         or math.floor(os.time() * 1000)
     local frame = Perception.sightFrame(now)

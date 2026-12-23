@@ -1838,7 +1838,9 @@ local function interruptPassiveState(actor, shell, state, now)
         if contact or Decisions.recoveryPursuit(shell, threat, threatKind) then
             state.threat, state.threatKind = threat, threatKind
         end
-        if not contact then return nil end
+        -- A movement-only companion must reach its recovery tick to turn and
+        -- respect the escape cooldown, even with a zombie at contact range.
+        if not contact or Decisions.adapters.canAttack == false then return nil end
         cancelStateAction(actor, state, "recovery_contact")
         local defended = startCombat(actor, shell, threat, threatKind, "recovery_self_defence")
         if defended ~= nil then defended.selfDefence = true; return defended end

@@ -97,6 +97,107 @@ class ALifeLuaTest {
                 """, "policy-gaits-test"));
     }
 
+    @Test void injuredActorWithBlockedRetreatKeepsProcessingZombieContact() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local blocked, status, attempts, faced = true, "idle", 0, 0
+                local direction = math.pi
+                local brain = create("bot", 100, 100, 0, {
+                    start = function()
+                        attempts = attempts + 1
+                        if blocked then return false end
+                        status = "running"
+                        return true
+                    end,
+                    status = function() return status end,
+                    cancel = function() status = "failed"; return true end,
+                    face = function(dx,dy)
+                        assert(dx*dx + dy*dy > 0.99)
+                        faced = faced + 1
+                        direction = math.acos(math.max(-1, math.min(1, dx))) * (dy < 0 and -1 or 1)
+                        return true
+                    end,
+                })
+                local contact = {identity="z:42:10", id=42, zombie=true, x=100.5,y=100,z=0,
+                    direction=math.pi, targetingActor=true}
+                local function injured()
+                    local sample = observed(100,100,0,0.1,{contact})
+                    sample.health, sample.bleedingParts = 0.2, 2
+                    sample.direction = direction
+                    return sample
+                end
+                for ms=1000,10000,100 do
+                    assert(brain.tick(ms, injured(), 5).kind == "recovering")
+                end
+                assert(attempts > 1 and attempts < 30 and faced > 0, "attempts="..attempts.." facing="..faced)
+                assert(math.cos(direction) > 0.95, "recovering companion must face its pursuer")
+                blocked = false
+                assert(brain.tick(10600, injured(), 5).kind == "retreat")
+                status = "failed"
+                assert(brain.tick(10700, injured(), 5).kind == "recovering")
+                assert(brain.tick(11300, injured(), 5).kind == "retreat")
+                local down = injured()
+                down.onFloor = true
+                assert(brain.tick(11400, down, 5) == nil and status == "failed")
+                local cleared = observed(100,100,0,0.1)
+                cleared.health, cleared.woundedParts, cleared.bleedingParts, cleared.direction = 0.99, 1, 1, direction
+                assert(brain.tick(12000, cleared, 5).kind ~= "retreat")
+                local dead = injured()
+                dead.alive = false
+                local deadState = brain.tick(12100, dead, 5)
+                assert(deadState == nil and status == "failed", tostring(deadState) .. ":" .. status)
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "blocked-retreat-contact"));
+    }
+
+    @Test void woundedRecoveryResumesPatrolAfterZombieDisappears() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local status, direction = "idle", math.pi/2
+                local brain = create("NPC-fixture-one", 11423.5,6874.5,0,{
+                    start = function() status="running"; return true end,
+                    status = function() return status end,
+                    cancel = function() status="failed"; return true end,
+                    face = function(dx,dy) direction=math.acos(dx)*(dy<0 and -1 or 1); return true end,
+                    loadedAt = function() return true end,
+                    retreatTarget = function(x,y) return {x=x,y=y,z=0} end,
+                    setPace = function() return true end,
+                },2.2259,6,0,9)
+                local contact = {identity="z:42:0", id=42, zombie=true, x=11423.5,y=6871.5,z=0,direction=math.pi/2,targetingActor=true}
+                brain.tick(500,observed(11423.5,6874.5,0,1),5,2.2259,6,0,9)
+                status="failed"
+                local beforeClear, clearAt
+                for ms=1000,5000,50 do
+                    local sample=observed(11423.5,6874.5,0,1,{contact})
+                    sample.direction=direction
+                    if ms>=2500 then contact.y=6874.2; sample.health=0.99; sample.woundedParts=1; sample.bleedingParts=1 end
+                    local state=brain.tick(ms,sample,5,2.2259,6,0,9)
+                    if state.kind=="retreat" then status="failed" end
+                    if ms>=3500 and state.kind=="recovering" then beforeClear,clearAt=state,ms+50; break end
+                end
+                assert(beforeClear~=nil)
+                local shell=ProjectALife.Watchdog.bindings["NPC-fixture-one"].shell
+                ProjectALife.Combat.postureUntilMs[shell]=clearAt-1
+                local resumed=false
+                for ms=clearAt,clearAt+500,50 do
+                    local sample=observed(11423.5,6874.5,0,1)
+                    sample.direction=direction; sample.health=0.99; sample.woundedParts=1; sample.bleedingParts=1
+                    local state=brain.tick(ms,sample,5,2.2259,6,0,9)
+                    resumed=resumed or state.kind=="movement" and state.intent=="patrol"
+                end
+                assert(resumed,"patrol should resume after the contact disappears")
+                brain.close()
+                assert(#caught==0,table.concat(caught," | "))
+                return true
+                """, "wounded-resume-patrol"));
+    }
+
     @Test void directFollowRetargetsAndHoldsWhenLeaderIsLost() throws Exception {
         var lua = runtime();
         captureProtectedErrors(lua);

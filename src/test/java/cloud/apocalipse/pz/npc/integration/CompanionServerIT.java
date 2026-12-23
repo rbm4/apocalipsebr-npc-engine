@@ -477,6 +477,61 @@ class CompanionServerIT {
     }
 
     @Test
+    void bundledALifeFacesAndReceivesNativeZombieDamageDuringBlockedEscape() throws Exception {
+        threatFixture = true;
+        prepare();
+        try (var server = server("server", firstKey, secondKey, "11423,6874,0", "11416,6876,0");
+             var ingress = awaitIngress(server)) {
+            ingress.blockMovement(true);
+            try (var host = bot("alife-attack", firstKey, "engine", 120, LOOPBACK, "alife")) {
+                String[] admission = host.awaitEventLine(ACTOR_ADMITTED, SESSION).split(" ");
+                String id = admission[2];
+                host.await("NPC_EVENT COMPANION_MOVEMENT_CORRECTED", SESSION);
+                Path trigger = serverMods.resolve("fixture/42/alife-threat.txt");
+                Files.writeString(trigger, id + " " + admission[4] + " " + admission[5] + " " + admission[6] + " attack\n");
+                server.command("reloadlua NpcCompanionThreat.lua");
+                String zombie = server.awaitEventLine("NPC_FIXTURE_ZOMBIE_SPAWNED ", SESSION).split(" ")[1];
+                server.await("NPC_COMPANION_ZOMBIE_GRANTED actor=" + id + " zombie=" + zombie + " ", SESSION);
+                host.await("NPC_EVENT ZOMBIE_SIMULATED " + zombie, SESSION);
+                host.await("NPC_EVENT ALIFE_STATE recovering", SESSION);
+                host.await("NPC_EVENT ALIFE_FACE_CONFIRMED", SESSION);
+                Files.writeString(trigger, "wake\n");
+                server.command("reloadlua NpcCompanionThreat.lua");
+                server.await("reason=targeted_contact", SESSION);
+                host.await("NPC_EVENT ZOMBIE_RELEASED " + zombie, SESSION);
+                host.await("SERVER_ZOMBIE", SESSION);
+                server.await("outcome=native_damage=", SESSION);
+                Path log = run.resolve("alife-attack.log");
+                long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+                while (System.nanoTime() < deadline && !hasObservedWound(log)) Thread.sleep(100);
+                assertTrue(hasObservedWound(log), "A-Life must receive the real native wound");
+                Files.writeString(trigger, "inspect\n");
+                server.command("reloadlua NpcCompanionThreat.lua");
+                String[] wound = server.awaitEventLine("NPC_FIXTURE_ZOMBIE_WOUND ", SESSION).split(" ");
+                assertEquals(0.375, Double.parseDouble(wound[2]), 0.00001,
+                        "Native damage must preserve the companion's existing thirst");
+                assertTrue(Integer.parseInt(wound[3]) > 0, "Server must have a wounded native body part");
+                Files.writeString(trigger, "remove\n");
+                server.command("reloadlua NpcCompanionThreat.lua");
+                server.await("NPC_FIXTURE_ZOMBIE_REMOVED " + zombie, SESSION);
+                ingress.blockMovement(false);
+                host.await("NPC_EVENT ALIFE_CONTACT_CLEARED", SESSION);
+                host.await("NPC_EVENT ALIFE_GAIT_ACCEPTED " + id + " WALK ", SESSION);
+                String trace = Files.readString(log);
+                assertFalse(trace.contains("KahluaThread.luaMainloop> Exception thrown"));
+                assertFalse(trace.contains("ALIFE_LUA_PROTECTED_ERROR"));
+            }
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    private static boolean hasObservedWound(Path log) throws IOException {
+        return Files.readAllLines(log).stream().filter(line -> line.startsWith("NPC_EVENT ALIFE_VITALS "))
+                .map(line -> line.split(" ")).anyMatch(parts -> Double.parseDouble(parts[3]) > 0);
+    }
+
+    @Test
     void streamsNewWindowAfterAcceptedChunkCrossing() throws Exception {
         prepare();
         try (var server = server("server", firstKey, secondKey, "11415,6878,0", "11416,6876,0");
@@ -978,6 +1033,7 @@ class CompanionServerIT {
                 """.formatted(ordinarySpawn, port, udp));
         var command = javaCommand("2g");
         if (companionSpawn != null) command.add("-Dapocbr.npcCompanion.spawn=" + companionSpawn);
+        if (threatFixture) command.add("-Dapocbr.npc.logLevel=DEBUG");
         if (fixturePostgres != null) {
             command.add("-Dapocbr.npcCompanion.accounts=fixture-one=" + fixtureUsername);
             command.add("-Dapocbr.postgres.serverId=8001");
@@ -1044,6 +1100,30 @@ class CompanionServerIT {
                     print("NPC_FIXTURE_ZOMBIE_REMOVED " .. id)
                     return
                 end
+                if command == "wake" then
+                    local zombie, actor = assert(NpcFixtureThreat), assert(NpcFixtureVictim)
+                    actor:getStats():set(CharacterStat.THIRST, 0.375)
+                    zombie:setUseless(false)
+                    zombie:faceThisObject(actor)
+                    zombie:setTarget(actor)
+                    return
+                end
+                if command == "inspect" then
+                    local actor = assert(NpcFixtureVictim)
+                    local parts, wounded = actor:getBodyDamage():getBodyParts(), 0
+                    for i=0,parts:size()-1 do
+                        local part = parts:get(i)
+                        if part:getHealth() < 100 or part:bleeding() or part:bitten() or part:scratched()
+                                or part:isCut() or part:isDeepWounded() or part:getFractureTime() > 0 then
+                            wounded = wounded + 1
+                        end
+                    end
+                    print("NPC_FIXTURE_ZOMBIE_WOUND " .. actor:getBodyDamage():getOverallBodyHealth()
+                        .. " " .. actor:getStats():get(CharacterStat.THIRST) .. " " .. wounded)
+                    return
+                end
+                local attack = string.sub(command, -7) == " attack"
+                if attack then command = string.sub(command, 1, -8) end
                 local id, x, y, z = string.match(command, "^(%d+) ([%d.]+) ([%d.]+) ([%d.]+)$")
                 id, x, y, z = tonumber(id), math.floor(tonumber(x)), math.floor(tonumber(y)), tonumber(z)
                 local cell, actor = getCell(), nil
@@ -1063,8 +1143,23 @@ class CompanionServerIT {
                 local heading = actor:getDirectionAngleRadians()
                 local best, bestScore
                 local squareX, squareY = math.floor(actor:getX()), math.floor(actor:getY())
-                for dy = -4, 4 do
-                    for dx = -4, 4 do
+                local function clearApproach(dx, dy)
+                    if dx ~= 0 and dy ~= 0 then return false end
+                    local stepX = dx == 0 and 0 or (dx > 0 and 1 or -1)
+                    local stepY = dy == 0 and 0 or (dy > 0 and 1 or -1)
+                    local previous = actor:getCurrentSquare()
+                    for i=1,math.max(math.abs(dx),math.abs(dy)) do
+                        local nextSquare = cell:getGridSquare(squareX + i*stepX, squareY + i*stepY, z)
+                        if not nextSquare or not nextSquare:isFree(true) or nextSquare:HasStairs()
+                                or previous:testCollideAdjacentAdvanced(stepX,stepY,0,false)
+                                or previous:getDoorTo(nextSquare) ~= nil then return false end
+                        previous = nextSquare
+                    end
+                    return true
+                end
+                local radius = 4
+                for dy = -radius, radius do
+                    for dx = -radius, radius do
                         local distance = math.sqrt(dx * dx + dy * dy)
                         if distance >= 3 and distance < 3.7 then
                             local square = cell:getGridSquare(squareX + dx, squareY + dy, z)
@@ -1073,7 +1168,9 @@ class CompanionServerIT {
                             local score = -(dx * math.cos(heading) + dy * math.sin(heading)) / distance
                             if square and square:isFree(true) and not square:HasStairs()
                                     and (sight == "Clear" or sight == "ClearThroughOpenDoor"
-                                    or sight == "ClearThroughWindow") and (bestScore == nil or score > bestScore) then
+                                    or sight == "ClearThroughWindow")
+                                    and (not attack or (sight == "Clear" and clearApproach(dx,dy)))
+                                    and (bestScore == nil or score > bestScore) then
                                 best, bestScore = square, score
                             end
                         end
@@ -1085,6 +1182,9 @@ class CompanionServerIT {
                 NpcFixtureThreat:setUseless(true)
                 NpcFixtureThreat:setLastX(NpcFixtureThreat:setNextX(NpcFixtureThreat:setX(best:getX() + 0.5)))
                 NpcFixtureThreat:setLastY(NpcFixtureThreat:setNextY(NpcFixtureThreat:setY(best:getY() + 0.5)))
+                if attack then
+                    NpcFixtureVictim = actor
+                end
                 print("NPC_FIXTURE_ZOMBIE_SPAWNED " .. NpcFixtureThreat:getOnlineID()
                     .. " " .. NpcFixtureThreat:getX() .. " " .. NpcFixtureThreat:getY())
                 """);

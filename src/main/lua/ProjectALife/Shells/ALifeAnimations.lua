@@ -1101,7 +1101,10 @@ function Animations.presentWeapon(shell, item, itemType, class, held)
 end
 
 function Animations.inventoryItems(shell)
-    return shell:getInventory():getItems()
+    if shell == nil or type(shell.getInventory) ~= "function" then return nil end
+    local inventory = shell:getInventory()
+    if inventory == nil or type(inventory.getItems) ~= "function" then return nil end
+    return inventory:getItems()
 end
 
 function Animations.wantedWeaponType(shell)

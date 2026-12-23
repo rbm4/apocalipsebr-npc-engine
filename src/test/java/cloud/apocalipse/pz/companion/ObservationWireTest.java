@@ -18,7 +18,7 @@ class ObservationWireTest {
         var contact = new ObservationWire.Contact(ObservationWire.Kind.CLIENT_ZOMBIE, (short) 42, 9, 104, 100, 0);
         var result = new ObservationWire.Exchange(NO_GRANTS, snapshot(List.of(contact)));
         byte[] payload = encode(result);
-        assertEquals("030142c8000042c80000000000003f4000003f0000005102010102002a0000000942d0000042c8000000000000030000",
+        assertEquals("040142c8000042c80000000000003f4000003f0000003f0000005102010102002a0000000942d0000042c80000000000000000000000030000",
                 HexFormat.of().formatHex(payload));
         var bytes = new ByteArrayOutputStream();
         Wire.send(new DataOutputStream(bytes), Wire.Kind.OBSERVE_RESULT, 7, 42, payload);
@@ -29,6 +29,23 @@ class ObservationWireTest {
         assertEquals(result, ObservationWire.Exchange.read(Wire.payload(input, frame)));
     }
 
+    @Test void verifiesFacingAndDecodesLegacyWithoutInventingDirection() throws IOException {
+        var contact = new ObservationWire.Contact(ObservationWire.Kind.SERVER_ZOMBIE, (short) 42, 9,
+                104, 100, 0, null, -1.5f, true);
+        var result = new ObservationWire.Exchange(NO_GRANTS, snapshot(List.of(contact)));
+        var decoded = ObservationWire.Exchange.read(input(encode(result))).snapshot();
+        assertEquals(0.5f, decoded.direction());
+        assertEquals(-1.5f, decoded.contacts().getFirst().direction());
+        assertTrue(decoded.contacts().getFirst().targetingActor());
+        byte[] legacy = HexFormat.of().parseHex("030142c8000042c80000000000003f4000003f0000005102010102002a0000000942d0000042c8000000000000030000");
+        var old = ObservationWire.Exchange.read(input(legacy)).snapshot();
+        assertTrue(Float.isNaN(old.direction()));
+        assertTrue(Float.isNaN(old.contacts().getFirst().direction()));
+        assertFalse(old.contacts().getFirst().targetingActor());
+        byte[] invalid = encode(result);
+        java.nio.ByteBuffer.wrap(invalid).putFloat(22, Float.NaN);
+        assertThrows(IOException.class, () -> ObservationWire.Exchange.read(input(invalid)));
+    }
     @Test void distinguishesUnavailableFromAnObservedEmptyArea() throws IOException {
         assertNull(ObservationWire.Exchange.read(input(encode(new ObservationWire.Exchange(NO_GRANTS, null)))).snapshot());
         var empty = ObservationWire.Exchange.read(input(encode(new ObservationWire.Exchange(NO_GRANTS, snapshot(List.of())))));
@@ -43,7 +60,7 @@ class ObservationWireTest {
             byte[] bytes = encode(new ObservationWire.Exchange(NO_GRANTS, snapshot(List.of(contact))));
             assertThrows(IOException.class, () -> ObservationWire.Exchange.read(input(bytes)));
         }
-        assertThrows(IOException.class, () -> ObservationWire.Exchange.read(input(new byte[]{4, 0, 3, 0, 0})));
+        assertThrows(IOException.class, () -> ObservationWire.Exchange.read(input(new byte[]{5, 0, 3, 0, 0})));
     }
 
     @Test void carriesTheServerPlayerNameSeparatelyFromOnlineIdentity() throws IOException {
@@ -55,7 +72,7 @@ class ObservationWireTest {
 
     private static ObservationWire.Snapshot snapshot(List<ObservationWire.Contact> contacts) {
         return new ObservationWire.Snapshot(100, 100, 0, 0.75f, 0.5f, true, false, false,
-                Wire.Gait.RUN, true, 2, 1, contacts);
+                Wire.Gait.RUN, true, 2, 1, 0.5f, contacts);
     }
 
     private static byte[] encode(ObservationWire.Exchange exchange) throws IOException {

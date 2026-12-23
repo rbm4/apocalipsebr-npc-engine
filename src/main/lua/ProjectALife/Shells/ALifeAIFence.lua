@@ -509,8 +509,7 @@ function Fence.positionOf(shell)
 end
 
 function Fence.snapDirection(shell, dx, dy)
-    shell:setTargetAndCurrentDirection(dx, dy)
-    return true
+    return shell:setTargetAndCurrentDirection(dx, dy) ~= false
 end
 
 function Fence.forwardXY(shell)
@@ -583,10 +582,11 @@ function Fence.faceAimPoint(shell, aimX, aimY, suppliedNow, suppliedState, sourc
     facing.x, facing.y, facing.atMs = dx, dy, now
     Fence.aimFacing[shell] = facing
     Fence.faceNote(shell, source, dx, dy, aimX, aimY, now)
-    if shell.setTargetAndCurrentDirection ~= nil
-            and pcall(Fence.snapDirection, shell, dx, dy) then
-        return true
+    if shell.setTargetAndCurrentDirection ~= nil then
+        local ok, turned = pcall(Fence.snapDirection, shell, dx, dy)
+        if ok and turned then return true end
     end
+    if type(shell.faceLocationF) ~= "function" then return false end
     local turned, turnError = pcall(shell.faceLocationF, shell, aimX, aimY)
     if turned then return true end
     return false, turnError

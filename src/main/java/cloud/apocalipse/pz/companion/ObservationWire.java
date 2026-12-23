@@ -13,8 +13,8 @@ public final class ObservationWire {
     public static final int RADIUS = 5;
     public static final int MAX_AGE_MS = 1250;
     public static final int MAX_PLAYER_NAME = 68;
-    public static final int RESULT_BYTES = 2 + 24 + CONTACT_LIMIT * (21 + 3 * MAX_PLAYER_NAME) + ZombieWire.RESULT_BYTES;
-    private static final int VERSION = 3;
+    public static final int RESULT_BYTES = 2 + 28 + CONTACT_LIMIT * (26 + 3 * MAX_PLAYER_NAME) + ZombieWire.RESULT_BYTES;
+    private static final int VERSION = 4;
 
     private ObservationWire() { }
 
@@ -22,9 +22,12 @@ public final class ObservationWire {
         PLAYER, SERVER_ZOMBIE, CLIENT_ZOMBIE, LEASE_ZOMBIE, OTHER_LEASE_ZOMBIE
     }
 
-    public record Contact(Kind kind, short id, int instance, float x, float y, float z, String playerName) {
+    public record Contact(Kind kind, short id, int instance, float x, float y, float z, String playerName, float direction, boolean targetingActor) {
         public Contact(Kind kind, short id, int instance, float x, float y, float z) {
-            this(kind, id, instance, x, y, z, null);
+            this(kind, id, instance, x, y, z, null, 0, false);
+        }
+        public Contact(Kind kind, short id, int instance, float x, float y, float z, String playerName) {
+            this(kind, id, instance, x, y, z, playerName, 0, false);
         }
         public boolean zombie() { return kind != Kind.PLAYER; }
         public String identity() { return (zombie() ? "z:" : "p:") + id + ":" + instance; }
@@ -37,7 +40,7 @@ public final class ObservationWire {
 
     public record Snapshot(float x, float y, float z, float health, float endurance,
                            boolean alive, boolean asleep, boolean onFloor, Wire.Gait gait, boolean complete,
-                           int woundedParts, int bleedingParts, List<Contact> contacts) {
+                           int woundedParts, int bleedingParts, float direction, List<Contact> contacts) {
         public Snapshot { contacts = List.copyOf(contacts); }
 
         private void write(DataOutputStream out) throws IOException {
@@ -46,6 +49,7 @@ public final class ObservationWire {
             out.writeFloat(z);
             out.writeFloat(health);
             out.writeFloat(endurance);
+            out.writeFloat(direction);
             int flags = (alive ? 1 : 0) | (asleep ? 2 : 0) | (onFloor ? 4 : 0)
                     | (complete ? 16 : 0) | (gait.ordinal() << 5);
             out.writeByte(flags);
@@ -59,6 +63,8 @@ public final class ObservationWire {
                 out.writeFloat(contact.x());
                 out.writeFloat(contact.y());
                 out.writeFloat(contact.z());
+                out.writeFloat(contact.direction());
+                out.writeBoolean(contact.targetingActor());
                 if (!contact.zombie()) out.writeUTF(contact.playerName());
             }
         }
@@ -66,12 +72,13 @@ public final class ObservationWire {
         private static Snapshot read(DataInputStream in, int version) throws IOException {
             float x = in.readFloat(), y = in.readFloat(), z = in.readFloat();
             float health = in.readFloat(), endurance = in.readFloat();
+            float direction = version >= 4 ? in.readFloat() : Float.NaN;
             int flags = in.readUnsignedByte(), wounded = in.readUnsignedByte(), bleeding = in.readUnsignedByte();
             int count = in.readUnsignedByte();
             int gait = version == 1 ? ((flags & 8) == 0 ? 0 : 1) : flags >>> 5;
             var gaits = Wire.Gait.values();
             if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)
-                    || !ratio(health) || !ratio(endurance) || gait >= gaits.length
+                    || version >= 4 && !validDirection(direction) || !ratio(health) || !ratio(endurance) || gait >= gaits.length
                     || (version == 1 ? flags > 31 : (flags & 8) != 0) || count > CONTACT_LIMIT
                     || wounded > 32 || bleeding > wounded || (flags & 1) == 0 && count != 0) {
                 throw new IOException("Invalid companion observation");
@@ -85,20 +92,26 @@ public final class ObservationWire {
                 short id = in.readShort();
                 int instance = in.readInt();
                 float cx = in.readFloat(), cy = in.readFloat(), cz = in.readFloat();
+                float contactDirection = version >= 4 ? in.readFloat() : Float.NaN;
+                int targeting = version >= 4 ? in.readUnsignedByte() : 0;
+                if (targeting > 1 || targeting == 1 && kinds[kind] == Kind.PLAYER) throw new IOException("Invalid companion contact targeting");
+                boolean targetingActor = targeting == 1;
+                if (version >= 4 && !validDirection(contactDirection)) throw new IOException("Invalid companion contact direction");
                 String playerName = version >= 3 && kinds[kind] == Kind.PLAYER ? in.readUTF() : null;
                 if (version >= 3 && kinds[kind] == Kind.PLAYER && !validPlayerName(playerName)) {
                     throw new IOException("Invalid companion player contact name");
                 }
-                var contact = new Contact(kinds[kind], id, instance, cx, cy, cz, playerName);
+                var contact = new Contact(kinds[kind], id, instance, cx, cy, cz, playerName, contactDirection, targetingActor);
                 if (contact.id() < 0 || contact.z() != z
                         || !(Math.hypot(contact.x() - x, contact.y() - y) <= RADIUS)
                         || !identities.add(contact.identity())) throw new IOException("Invalid companion contact");
                 contacts.add(contact);
             }
             return new Snapshot(x, y, z, health, endurance, (flags & 1) != 0, (flags & 2) != 0,
-                    (flags & 4) != 0, gaits[gait], (flags & 16) != 0, wounded, bleeding, contacts);
+                    (flags & 4) != 0, gaits[gait], (flags & 16) != 0, wounded, bleeding, direction, contacts);
         }
 
+        private static boolean validDirection(float value) { return Float.isFinite(value) && Math.abs(value) <= 2 * Math.PI; }
         private static boolean ratio(float value) { return value >= 0 && value <= 1; }
     }
 

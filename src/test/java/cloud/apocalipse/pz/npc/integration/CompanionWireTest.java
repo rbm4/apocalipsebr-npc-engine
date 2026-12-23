@@ -18,7 +18,7 @@ class CompanionWireTest {
     private static final Wire.ApiKey EXAMPLE_KEY = new Wire.ApiKey("example", "A".repeat(43));
 
     static byte[] goldenHello() throws IOException {
-        try (var input = CompanionWireTest.class.getResourceAsStream("/companion/hello-v10.hex")) {
+        try (var input = CompanionWireTest.class.getResourceAsStream("/companion/hello-v11.hex")) {
             assertNotNull(input);
             return HexFormat.of().parseHex(new String(input.readAllBytes(), StandardCharsets.US_ASCII)
                     .replaceAll("\\s", ""));
@@ -42,6 +42,9 @@ class CompanionWireTest {
     }
 
     @Test void frameRejectsOversizedAndTruncatedPayload() throws Exception {
+        byte[] oldProtocol = goldenHello();
+        ByteBuffer.wrap(oldProtocol).putShort(4, (short) 10);
+        assertThrows(IOException.class, () -> Wire.readHeader(stream(oldProtocol)));
         byte[] oversized = goldenHello();
         ByteBuffer.wrap(oversized).putInt(8, Integer.MAX_VALUE);
         assertThrows(IOException.class, () -> Wire.readHeader(stream(oversized)));

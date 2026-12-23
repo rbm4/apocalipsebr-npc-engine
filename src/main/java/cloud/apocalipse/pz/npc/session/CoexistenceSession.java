@@ -132,6 +132,11 @@ final class CoexistenceSession implements AutoCloseable {
         for (short id : authorized) {
             var zombie = GameClient.getZombie(id);
             if (zombie != null && zombie.getOwner() == connection && !zombie.isDead()) {
+                // Once a roaming replica reaches the handoff boundary, report its last
+                // step and wait for the server's encounter controller to take over.
+                // RakNet-owned zombies keep the ordinary native simulation path.
+                if (companionGrants.containsKey(id) && Math.hypot(zombie.getX() - player.actor().getX(),
+                        zombie.getY() - player.actor().getY()) <= ZombieWire.CONTACT_DISTANCE) continue;
                 player.actor().TestZombieSpotPlayer(zombie);
                 // Native footstep events can register FMOD parameters even with a dummy emitter.
                 zombie.getFMODParameters().parameterList.clear();
@@ -192,6 +197,10 @@ final class CoexistenceSession implements AutoCloseable {
             var zombie = GameClient.getZombie(grant.id());
             if (zombie != null) {
                 if (zombie.getOwner() != connection) simulator.becomeLocal(zombie);
+                // A server-selected pursuit can arrive before a native path goal has
+                // been published. Resume that known target through the native pathfinder.
+                if (zombie.getTarget() == player.actor() && !zombie.isUseless()
+                        && zombie.getPathFindBehavior2().isGoalNone()) zombie.pathToCharacter(player.actor());
                 companionGrants.put(grant.id(), grant.generation());
                 authorized.add(grant.id());
                 LoginSession.event("ZOMBIE_ASSIGNED", Short.toString(grant.id()));

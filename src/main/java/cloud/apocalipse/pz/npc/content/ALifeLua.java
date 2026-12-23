@@ -20,6 +20,7 @@ public final class ALifeLua {
     private final KahluaThread thread;
     private final Map<String, Object> modules = new HashMap<>();
     private final Set<String> loading = new HashSet<>();
+    private final Set<String> reportedProtectedErrors = new HashSet<>();
     private final java.util.Random random = new java.util.Random();
 
     public ALifeLua(Path stdlib) throws IOException {
@@ -34,7 +35,8 @@ public final class ALifeLua {
         LuaCompiler.register(environment);
         thread = new KahluaThread(platform, environment);
         try (InputStream source = java.nio.file.Files.newInputStream(stdlib)) {
-            call(LuaCompiler.loadis(source, "stdlib.lua", environment));
+            call(LuaCompiler.loadis(source, "stdlib.lua", environment,
+                    new ChunkOrigin("stdlib.lua", stdlib.toString(), null)));
         }
         // Native Lua provides this separately from Kahlua's random object.
         environment.rawset("ZombRandBetween", (JavaFunction) (frame, count) -> {
@@ -55,6 +57,31 @@ public final class ALifeLua {
                 throw new IllegalStateException(failure);
             }
         });
+        environment.rawset("__headlessProtectedError", (JavaFunction) (frame, count) -> {
+            Object function = frame.get(0);
+            String location = String.valueOf(function);
+            if (function instanceof LuaClosure closure) {
+                var prototype = closure.prototype;
+                location = prototype.origin.file() + ":" + (prototype.lines.length == 0 ? 0 : prototype.lines[0]);
+            }
+            String error = location + " " + frame.get(1) + " " + (count > 2 ? frame.get(2) : "");
+            if (reportedProtectedErrors.size() < 32 && reportedProtectedErrors.add(error)) {
+                System.err.println("ALIFE_LUA_PROTECTED_ERROR " + error);
+            }
+            return 0;
+        });
+        evaluate("""
+                local native = pcall
+                local report = __headlessProtectedError
+                __headlessProtectedError = nil
+                pcall = function(fn, ...)
+                    local function checked(...)
+                        if not select(1, ...) then report(fn, select(2,...), select(3,...)) end
+                        return ...
+                    end
+                    return checked(native(fn,...))
+                end
+                """, "headless-protected-errors");
     }
 
     public Object require(String module) throws IOException {
@@ -65,7 +92,9 @@ public final class ALifeLua {
         if (!loading.add(module)) throw new IOException("Circular Lua require: " + module);
         try (InputStream source = ALifeLua.class.getResourceAsStream("/lua/" + module + ".lua")) {
             if (source == null) throw new IOException("Missing bundled Lua module: " + module);
-            Object result = call(LuaCompiler.loadis(source, module + ".lua", environment));
+            String name = module + ".lua";
+            Object result = call(LuaCompiler.loadis(source, name, environment,
+                    new ChunkOrigin(name, "/lua/" + name, null)));
             if (result == null) result = Boolean.TRUE;
             modules.put(module, result);
             return result;
@@ -83,7 +112,7 @@ public final class ALifeLua {
     }
 
     public Object evaluate(String source, String name) throws IOException {
-        return call(LuaCompiler.loadstring(source, name, environment));
+        return call(LuaCompiler.loadstring(source, name, environment, new ChunkOrigin(name, name, null)));
     }
 
     public KahluaTable table() {

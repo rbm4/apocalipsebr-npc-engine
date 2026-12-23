@@ -32,6 +32,15 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         getX = function() return observation.x end,
         getY = function() return observation.y end,
         getZ = function() return observation.z end,
+        getForwardDirection = function()
+            local direction = currentObservation and currentObservation.direction
+            if direction == nil then return {getX = function() return 0 end, getY = function() return 0 end} end
+            return {getX = function() return math.cos(direction) end, getY = function() return math.sin(direction) end}
+        end,
+        setTargetAndCurrentDirection = function(_, dx, dy)
+            return currentObservation ~= nil and currentObservation.direction ~= nil
+                and callbacks.face ~= nil and callbacks.face(dx, dy) == true
+        end,
         getHealth = function() return observation.health end,
         isDead = function() return not observation.alive end,
         isOnFloor = function() return currentObservation ~= nil and currentObservation.onFloor == true end,
@@ -118,7 +127,21 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             if currentObservation == nil or threat == nil or not threat.visible then return nil end
             local dx, dy = threat.x - observation.x, threat.y - observation.y
             return threat, math.sqrt(dx * dx + dy * dy), "zombie"
-        end, players = function() return {} end},
+        end, visible = function(_, candidate) return currentObservation ~= nil and candidate.visible == true end,
+            players = function() return {} end},
+        combat = {footZombies = function(_, radius)
+            local list = {}
+            for _, contact in pairs(contacts) do
+                local dx, dy = observation.x - contact.x, observation.y - contact.y
+                local distance = math.sqrt(dx * dx + dy * dy)
+                if contact.visible and distance <= radius then
+                    local facing = contact.direction ~= nil and distance > 0.01
+                        and (math.cos(contact.direction) * dx + math.sin(contact.direction) * dy) / distance or 0
+                    list[#list + 1] = {x=contact.x, y=contact.y, distance=distance, facing=facing, body=contact}
+                end
+            end
+            return list
+        end},
         survival = {retreat = true, retreatTarget = function(subject, contact, distance)
             local goal = ProjectALife.Survival.directRetreatTarget(subject, contact, distance)
             if goal == nil or callbacks.retreatTarget == nil then return goal end
@@ -147,8 +170,10 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
                     function contact:getModData() return self.data end
                     function contact:getOnlineID() return self.id end
                     function contact:isZombie() return true end
+                    function contact:getTarget() return self.targetingActor and shell or nil end
                 end
                 contact.x, contact.y, contact.z, contact.visible = seen.x, seen.y, seen.z, true
+                contact.direction, contact.targetingActor = seen.direction, seen.targetingActor
                 nextContacts[seen.identity] = contact
                 if threat == nil then threat = contact end
             end
@@ -214,6 +239,9 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             observation.health, observation.endurance, observation.alive = sample.health, sample.endurance, sample.alive
             if not sample.alive or sample.asleep or sample.onFloor or sample.z ~= z then
                 Ledger.cancelActor(uid, record.generation, "headless_body_unavailable")
+                -- The watchdog rejects action handlers for dead shells, so the
+                -- host must also stop any route that survived ledger cancellation.
+                if callbacks.status() == "running" then callbacks.cancel() end
                 return nil
             end
             if sample ~= previous then applyContacts(sample) end

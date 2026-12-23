@@ -57,6 +57,9 @@ class CompanionServerIT {
     private int backendPort;
     private int gamePort;
     private boolean cycleFixture;
+    private boolean threatFixture;
+    private boolean routeDoorFixture;
+    private boolean gaitFixture;
     private String fixturePostgres;
     private final String fixtureUsername = "fixturebot" + UUID.randomUUID().toString().substring(0, 8);
 
@@ -223,6 +226,191 @@ class CompanionServerIT {
     }
 
     @Test
+    void bundledALifeDecisionLoopMovesAnAdmittedCompanion() throws Exception {
+        verifyALifeCompanionRules();
+    }
+
+    @Test
+    void bundledALifeDecisionLoopMovesAPersistentCompanion() throws Exception {
+        fixturePostgres = System.getenv("NPC_IT_ISOLATED_POSTGRES_URL");
+        org.junit.jupiter.api.Assumptions.assumeTrue(fixturePostgres != null,
+                "An isolated PostgreSQL companion_fixture database is required");
+        if (!fixturePostgres.matches("jdbc:postgresql://127\\.0\\.0\\.1:[0-9]+/companion_fixture(?:\\?.*)?")) {
+            throw new IllegalArgumentException("Use an isolated loopback companion_fixture database");
+        }
+        verifyALifeCompanionRules();
+    }
+
+    private void verifyALifeCompanionRules() throws Exception {
+        cycleFixture = true;
+        prepare();
+        try (var server = server("server", firstKey, secondKey, true, "11416,6876,0");
+             var ingress = awaitIngress(server)) {
+            if (fixturePostgres != null) {
+                server.command("adduser " + fixtureUsername + " " + password);
+                server.await("User " + fixtureUsername + " created", SESSION);
+            }
+            verifyALifePatrol(server);
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    private void verifyALifePatrol(Child server) throws Exception {
+        try (var host = bot("alife-brain", firstKey, "engine", 35, LOOPBACK, "alife")) {
+            String id = host.awaitEventLine(ACTOR_ADMITTED, SESSION).substring(ACTOR_ADMITTED.length()).split(" ")[0];
+            host.await("NPC_EVENT ALIFE_READY " + id, SESSION);
+            host.await("NPC_EVENT ALIFE_DECISION_LOOP_READY", SESSION);
+            host.await("NPC_EVENT ALIFE_STATE movement patrol", SESSION);
+            host.await("NPC_EVENT ALIFE_MOVE_STARTED", SESSION);
+            host.await("NPC_EVENT NATIVE_STRIDE_ACTIVE", SESSION);
+            host.await("NPC_EVENT COMPANION_MOVEMENT_ACCEPTED " + id, SESSION);
+            host.await("NPC_EVENT ALIFE_MOVE_FINISHED SUCCEEDED", SESSION);
+            host.await("NPC_FIXTURE_CLIENT_READ_BACK 0.375 true", SESSION);
+            assertEquals(0, host.exit(SESSION));
+            server.await("NPC_COMPANION_ACTOR_RELEASED keyId=fixture-one", SESSION);
+            assertTrue(host.has("NPC_EVENT ALIFE_RELEASED"));
+            assertFalse(host.has("NPC_EVENT ALIFE_CLEANUP_FAILED"));
+            String log = Files.readString(run.resolve("alife-brain.log"));
+            String decisionLog = log.substring(log.indexOf("NPC_EVENT ALIFE_READY"));
+            assertFalse(decisionLog.contains("KahluaThread.luaMainloop> Exception thrown"),
+                    "A-Life must avoid recurring protected-call errors on the actual game runtime");
+        }
+    }
+
+    @Test
+    void bundledALifeOpensRouteDoorAndResumesAfterConfirmation() throws Exception {
+        routeDoorFixture = true;
+        prepare();
+        org.junit.jupiter.api.Assumptions.assumeFalse(steam, "The ordinary observer uses non-Steam RakNet");
+        try (var server = server("server", firstKey, secondKey, true, "11416,6876,0");
+             var ingress = awaitIngress(server)) {
+            for (String username : List.of("fixtureanchor", "fixtureobserver")) {
+                server.command("adduser " + username + " " + password);
+                server.await("User " + username + " created", SESSION);
+            }
+            try (var anchor = ordinaryBot("door-anchor", "stream-world", 45, "fixtureanchor")) {
+                anchor.await("NPC_EVENT WORLD_READY ", SESSION);
+                Files.writeString(serverMods.resolve("fixture/42/route-door.txt"), "stage\n");
+                server.command("reloadlua NpcCompanionRouteDoors.lua");
+                server.await("NPC_FIXTURE_ROUTE_DOORS_READY", SESSION);
+            }
+            try (var observer = ordinaryBot("door-observer", "stream-world", 240)) {
+                observer.await("NPC_EVENT WORLD_READY ", SESSION);
+                try (var host = bot("alife-door", firstKey, "engine", 45, LOOPBACK, "alife")) {
+                    String id = host.awaitEventLine(ACTOR_ADMITTED, SESSION).split(" ")[2];
+                    host.await("NPC_EVENT ALIFE_STATE movement patrol", SESSION);
+                    String queued = "NPC_EVENT ALIFE_DOOR_QUEUED ";
+                    String[] fields = host.awaitEventLine(queued, SESSION).substring(queued.length()).split(" ", 2);
+                    String operation = fields[0], door = fields[1];
+                    String opened = "NPC_COMPANION_DOOR_APPLIED actor=" + id + " door=" + door + " open=true";
+                    String completed = "NPC_EVENT ALIFE_DOOR_COMPLETED " + operation;
+                    server.await(opened, SESSION);
+                    observer.await("NPC_EVENT DOOR_SYNCED " + door + " true", SESSION);
+                    host.await(completed + "\n", SESSION);
+                    host.await("NPC_EVENT ALIFE_MOVE_FINISHED SUCCEEDED", SESSION);
+                    assertEquals(0, host.exit(SESSION));
+                    var trace = Files.readAllLines(run.resolve("alife-door.log"));
+                    int running = trace.indexOf("NPC_EVENT ALIFE_DOOR_RUNNING " + operation);
+                    int confirmation = trace.indexOf(completed);
+                    assertTrue(running >= 0 && confirmation > running);
+                    String accepted = "NPC_EVENT COMPANION_MOVEMENT_ACCEPTED " + id + " ";
+                    assertTrue(trace.subList(running, confirmation).stream().noneMatch(line -> line.startsWith(accepted)));
+                    assertTrue(trace.subList(confirmation + 1, trace.size()).stream().anyMatch(line -> line.startsWith(accepted)));
+                    assertEquals(1, Files.readAllLines(run.resolve("server.log")).stream().filter(line -> line.contains(opened)).count());
+                }
+            }
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    @Test
+    void bundledALifeSneakIsPresentedToOrdinaryObserver() throws Exception {
+        gaitFixture = true;
+        prepare();
+        org.junit.jupiter.api.Assumptions.assumeFalse(steam, "The gait observer uses non-Steam RakNet");
+        try (var server = server("server", firstKey, secondKey, true, "11416,6876,0");
+             var ingress = awaitIngress(server)) {
+            server.command("adduser fixtureobserver " + password);
+            server.await("User fixtureobserver created", SESSION);
+            try (var observer = ordinaryBot("gait-observer", "join", 240)) {
+                observer.awaitAdmission(SESSION);
+                // The upstream stealth roll for NPC-fixture-two selects sneak in its first patrol slot.
+                try (var host = bot("alife-sneak", secondKey, "engine", 22, LOOPBACK, "alife")) {
+                    String id = host.awaitEventLine(ACTOR_ADMITTED, SESSION).split(" ")[2];
+                    host.await("NPC_EVENT ALIFE_STATE movement patrol", SESSION);
+                    host.await("NPC_EVENT ALIFE_GAIT_ACCEPTED " + id + " SNEAK ", SESSION);
+                    observer.await("gait=SNEAK", SESSION);
+                    assertTrue(Files.readAllLines(run.resolve("gait-observer.log")).stream().anyMatch(line ->
+                            line.startsWith("NPC_EVENT PLAYER_PREDICTION_OBSERVED " + id + " ") && line.endsWith(" gait=SNEAK")));
+                    host.await("NPC_EVENT ALIFE_GAIT_ACCEPTED " + id + " IDLE ", SESSION);
+                    assertEquals(0, host.exit(SESSION));
+                }
+            }
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    @Test
+    void bundledALifeRetreatsFromADelegatedZombie() throws Exception {
+        threatFixture = true;
+        prepare();
+        try (var server = server("server", firstKey, secondKey, true, "11416,6876,0");
+             var ingress = awaitIngress(server);
+             var host = bot("alife-threat", firstKey, "engine", 45, LOOPBACK, "alife")) {
+            String id = host.awaitEventLine(ACTOR_ADMITTED, SESSION).split(" ")[2];
+            host.await("NPC_EVENT ALIFE_STATE movement patrol", SESSION);
+            host.await("NPC_EVENT ALIFE_GAIT_ACCEPTED " + id + " WALK ", SESSION);
+            String accepted = "NPC_EVENT COMPANION_MOVEMENT_ACCEPTED " + id + " ";
+            String[] position = host.awaitEventLine(accepted, SESSION).substring(accepted.length()).split(" ");
+            Path trigger = serverMods.resolve("fixture/42/alife-threat.txt");
+            Files.writeString(trigger, id + " " + position[0] + " " + position[1] + " " + position[2] + "\n");
+            server.command("reloadlua NpcCompanionThreat.lua");
+            String spawned = "NPC_FIXTURE_ZOMBIE_SPAWNED ";
+            String[] zombie = server.awaitEventLine(spawned, SESSION).substring(spawned.length()).split(" ");
+            server.await("NPC_COMPANION_ZOMBIE_GRANTED actor=" + id + " zombie=" + zombie[0] + " ", SESSION);
+            host.await("NPC_EVENT ALIFE_CONTACT z:" + zombie[0] + ":", SESSION);
+            host.await("NPC_EVENT ALIFE_MOVE_CANCELLED movement patrol", SESSION);
+            host.await("NPC_EVENT ALIFE_STATE retreat ", SESSION);
+            Path logPath = run.resolve("alife-threat.log");
+            assertAcceptedRetreatStep(logPath, accepted, Double.parseDouble(zombie[1]), Double.parseDouble(zombie[2]));
+            Files.writeString(trigger, "remove\n");
+            server.command("reloadlua NpcCompanionThreat.lua");
+            server.await("NPC_FIXTURE_ZOMBIE_REMOVED " + zombie[0], SESSION);
+            host.await("NPC_EVENT ALIFE_CONTACT_CLEARED z:" + zombie[0] + ":", SESSION);
+            host.awaitCount("NPC_EVENT ALIFE_STATE movement patrol", 2, SESSION);
+            assertEquals(0, host.exit(SESSION));
+            String log = Files.readString(logPath);
+            String decisionLog = log.substring(log.indexOf("NPC_EVENT ALIFE_READY"));
+            assertFalse(decisionLog.contains("KahluaThread.luaMainloop> Exception thrown"));
+            assertTrue(log.lines().anyMatch(line -> line.startsWith("NPC_EVENT ALIFE_CONTACT z:" + zombie[0] + ":")
+                    && line.endsWith(" LEASE_ZOMBIE")), "Lua must see the fixture zombie as delegated");
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    private static void assertAcceptedRetreatStep(Path log, String accepted, double zx, double zy) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (System.nanoTime() < deadline) {
+            String trace = Files.readString(log);
+            String retreat = trace.substring(trace.indexOf("NPC_EVENT ALIFE_STATE retreat "));
+            var steps = retreat.lines().filter(line -> line.startsWith(accepted))
+                    .map(line -> line.substring(accepted.length()).split(" ")).toList();
+            if (steps.size() >= 2) {
+                var first = steps.getFirst();
+                double start = Math.hypot(Double.parseDouble(first[0]) - zx, Double.parseDouble(first[1]) - zy);
+                if (steps.stream().anyMatch(move -> Float.parseFloat(move[3]) > Wire.Gait.WALK.speedLimit()
+                        && Math.hypot(Double.parseDouble(move[0]) - zx, Double.parseDouble(move[1]) - zy) > start + 0.35)) return;
+            }
+            Thread.sleep(100);
+        }
+        fail("The server did not accept a retreat step faster than walking and away from the fixture zombie");
+    }
+
+    @Test
     void streamsNewWindowAfterAcceptedChunkCrossing() throws Exception {
         prepare();
         try (var server = server("server", firstKey, secondKey, "11415,6878,0", "11416,6876,0");
@@ -310,6 +498,79 @@ class CompanionServerIT {
             verifyContentGate();
             server.command("quit");
             assertEquals(0, server.exit(Duration.ofSeconds(90)));
+        }
+    }
+
+    @Test
+    void interruptedContentResumesAndKeepsHeartbeatDuringCacheWait() throws Exception {
+        prepare();
+        Path archiveDir = run.resolve("companion-content-cache/archives");
+        try (var server = server("server", firstKey, secondKey);
+             var ingress = awaitIngress(server)) {
+            ingress.interruptNextDownload();
+            String digest;
+            long size;
+            try (var interrupted = bot("content-interrupted", firstKey, "validate-content", 0)) {
+                String[] offer = interrupted.awaitEventLine("NPC_EVENT CONTENT_OFFERED ", SESSION).split(" ");
+                digest = offer[2];
+                size = Long.parseLong(offer[3]);
+                assertTrue(size > Wire.CONTENT_BLOCK_SIZE);
+                interrupted.await("NPC_EVENT CONTENT_PROGRESS " + Wire.CONTENT_BLOCK_SIZE + " ", SESSION);
+                assertEquals(1, interrupted.exit(SESSION));
+                assertFalse(interrupted.has("NPC_EVENT CONTENT_VALIDATED"));
+            }
+            server.await("NPC_COMPANION_RELEASED session=", SESSION);
+            Path partial = archiveDir.resolve(digest + ".part");
+            assertEquals(Wire.CONTENT_BLOCK_SIZE, Files.size(partial));
+            Path lockPath = archiveDir.resolve(digest + ".lock");
+            try (var channel = java.nio.channels.FileChannel.open(lockPath, java.nio.file.StandardOpenOption.WRITE);
+                 var lock = channel.lock();
+                 var resumed = bot("content-resumed", firstKey, "validate-content", 0)) {
+                resumed.await("NPC_EVENT CONTENT_OFFERED ", SESSION);
+                // Eight successful 2-second heartbeat polls exceed the 15-second server idle deadline.
+                resumed.awaitCount("NPC_EVENT COMPANION_WORK_HEARTBEAT", 8, Duration.ofSeconds(35));
+                assertTrue(resumed.alive());
+                assertFalse(resumed.has("NPC_EVENT CONTENT_RESUMED"));
+                lock.release();
+                resumed.await("NPC_EVENT CONTENT_RESUMED " + Wire.CONTENT_BLOCK_SIZE + " " + size, SESSION);
+                resumed.await("NPC_EVENT CONTENT_DOWNLOADED ", SESSION);
+                resumed.await("NPC_EVENT CONTENT_VALIDATED ", SESSION);
+                assertEquals(0, resumed.exit(SESSION));
+                Path eventLog = Path.of(resumed.awaitEventLine("NPC_EVENT EVENT_LOG ", SESSION)
+                        .substring("NPC_EVENT EVENT_LOG ".length()));
+                String events = Files.readString(eventLog);
+                assertTrue(events.contains("NPC_EVENT CONTENT_RESUMED " + Wire.CONTENT_BLOCK_SIZE));
+                assertTrue(events.contains("NPC_EVENT COMPANION_WORK_HEARTBEAT"));
+                assertTrue(events.contains("NPC_EVENT CONTENT_VALIDATED "));
+            }
+            assertFalse(Files.exists(partial));
+            assertEquals(size, Files.size(archiveDir.resolve(digest + ".zip")));
+            assertEquals(digest, GameBuild.sha256(archiveDir.resolve(digest + ".zip")));
+            try (var warm = bot("content-resume-warm", secondKey, "validate-content", 0)) {
+                warm.await("NPC_EVENT CONTENT_CACHE_HIT " + digest, SESSION);
+                warm.await("NPC_EVENT CONTENT_VALIDATED ", SESSION);
+                assertEquals(0, warm.exit(SESSION));
+                assertFalse(warm.has("NPC_EVENT CONTENT_DOWNLOADED"));
+            }
+            Path archive = archiveDir.resolve(digest + ".zip");
+            byte[] wrongPrefix;
+            try (var input = Files.newInputStream(archive)) {
+                wrongPrefix = input.readNBytes(Wire.CONTENT_BLOCK_SIZE);
+            }
+            wrongPrefix[0] ^= 1;
+            // Only mutate this test's isolated cache, after both preceding clients have exited.
+            Files.delete(archive);
+            Files.write(partial, wrongPrefix);
+            try (var retry = bot("content-corrupt-resume", firstKey, "validate-content", 0)) {
+                retry.await("NPC_EVENT CONTENT_RESUMED " + Wire.CONTENT_BLOCK_SIZE, SESSION);
+                retry.await("NPC_EVENT CONTENT_DOWNLOAD_RETRY " + digest, SESSION);
+                retry.await("NPC_EVENT CONTENT_VALIDATED " + digest, SESSION);
+                assertEquals(0, retry.exit(SESSION));
+            }
+            assertFalse(Files.exists(partial));
+            assertEquals(digest, GameBuild.sha256(archive));
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
         }
     }
 
@@ -609,6 +870,13 @@ class CompanionServerIT {
                 print("NPC_FIXTURE_DOOR_TOGGLED " .. coordinates .. " " .. tostring(door:isOpen()))
                 """);
         if (cycleFixture) installCycleMod(serverLua);
+        if (threatFixture) installThreatMod(serverLua);
+        if (routeDoorFixture) installRouteDoorMod(serverLua);
+        if (threatFixture || gaitFixture) {
+            Files.writeString(settings.resolve("npc-bridge-fixture_SandboxVars.lua"),
+                    "SandboxVars = {VERSION = 6, Zombies = 4, ZombieConfig = {PopulationMultiplier = 0, "
+                            + "PopulationStartMultiplier = 0, PopulationPeakMultiplier = 0}}\n");
+        }
         var dependent = Files.createDirectories(serverMods.resolve("dependent/common"));
         Files.createDirectories(dependent.resolve("media/AnimSets"));
         Files.createDirectories(dependent.resolve("media/actiongroups"));
@@ -664,9 +932,102 @@ class CompanionServerIT {
         return child(name, command, variables);
     }
 
+    private static void installRouteDoorMod(Path serverLua) throws IOException {
+        Files.writeString(serverLua.resolve("NpcCompanionRouteDoors.lua"), """
+                local trigger = getModFileReader("npc-fixture-mod", "route-door.txt")
+                if not trigger then return end
+                trigger:close()
+                local cell = getCell()
+                local x, y, z = 11417, 6877, 0
+                local center = assert(cell:getGridSquare(x, y, z))
+                local count = 0
+                for _, edge in ipairs({{1,0}, {0,1}, {-1,0}, {0,-1}}) do
+                    local dx, dy = edge[1], edge[2]
+                    local other = cell:getGridSquare(x + dx, y + dy, z)
+                    if other and not center:testCollideAdjacentAdvanced(dx, dy, 0, false)
+                            and center:getDoorTo(other) == nil then
+                        local north = dy ~= 0
+                        local square = (dx > 0 or dy > 0) and other or center
+                        local sprite = getSprite(north and "fixtures_doors_01_1" or "fixtures_doors_01_0")
+                        local door = IsoDoor.new(cell, square, sprite, north)
+                        door:setLocked(false)
+                        door:setLockedByKey(false)
+                        square:AddSpecialObject(door)
+                        square:RecalcAllWithNeighbours(true)
+                        assert(not door:isOpen() and center:getDoorTo(other) == door)
+                        count = count + 1
+                    end
+                end
+                assert(count > 0)
+                print("NPC_FIXTURE_ROUTE_DOORS_READY " .. count)
+                """);
+    }
+
+    private static void installThreatMod(Path serverLua) throws IOException {
+        Files.writeString(serverLua.resolve("NpcCompanionThreat.lua"), """
+                local trigger = getModFileReader("npc-fixture-mod", "alife-threat.txt")
+                if not trigger then return end
+                local command = trigger:readLine()
+                trigger:close()
+                if command == "remove" then
+                    local zombie = assert(NpcFixtureThreat)
+                    local id = zombie:getOnlineID()
+                    zombie:removeFromWorld()
+                    zombie:removeFromSquare()
+                    NpcFixtureThreat = nil
+                    print("NPC_FIXTURE_ZOMBIE_REMOVED " .. id)
+                    return
+                end
+                local id, x, y, z = string.match(command, "^(%d+) ([%d.]+) ([%d.]+) ([%d.]+)$")
+                id, x, y, z = tonumber(id), math.floor(tonumber(x)), math.floor(tonumber(y)), tonumber(z)
+                local cell, actor = getCell(), nil
+                for dy = -2, 2 do
+                    for dx = -2, 2 do
+                        local square = cell:getGridSquare(x + dx, y + dy, z)
+                        if square then
+                            local bodies = square:getMovingObjects()
+                            for i = 0, bodies:size() - 1 do
+                                local body = bodies:get(i)
+                                if instanceof(body, "IsoPlayer") and body:getOnlineID() == id then actor = body end
+                            end
+                        end
+                    end
+                end
+                assert(actor, "Cannot locate the patrolling fixture companion")
+                local heading = actor:getDirectionAngleRadians()
+                local best, bestScore
+                local squareX, squareY = math.floor(actor:getX()), math.floor(actor:getY())
+                for dy = -4, 4 do
+                    for dx = -4, 4 do
+                        local distance = math.sqrt(dx * dx + dy * dy)
+                        if distance >= 3 and distance < 3.7 then
+                            local square = cell:getGridSquare(squareX + dx, squareY + dy, z)
+                            local sight = tostring(LosUtil.lineClear(cell, squareX, squareY, z,
+                                squareX + dx, squareY + dy, z, false))
+                            local score = -(dx * math.cos(heading) + dy * math.sin(heading)) / distance
+                            if square and square:isFree(true) and not square:HasStairs()
+                                    and (sight == "Clear" or sight == "ClearThroughOpenDoor"
+                                    or sight == "ClearThroughWindow") and (bestScore == nil or score > bestScore) then
+                                best, bestScore = square, score
+                            end
+                        end
+                    end
+                end
+                assert(best, "Cannot locate a free nearby zombie fixture square")
+                local zombies = addZombiesInOutfit(best:getX(), best:getY(), z, 1, "Generic01", 50)
+                NpcFixtureThreat = zombies:get(0)
+                NpcFixtureThreat:setUseless(true)
+                NpcFixtureThreat:setLastX(NpcFixtureThreat:setNextX(NpcFixtureThreat:setX(best:getX() + 0.5)))
+                NpcFixtureThreat:setLastY(NpcFixtureThreat:setNextY(NpcFixtureThreat:setY(best:getY() + 0.5)))
+                print("NPC_FIXTURE_ZOMBIE_SPAWNED " .. NpcFixtureThreat:getOnlineID()
+                    .. " " .. NpcFixtureThreat:getX() .. " " .. NpcFixtureThreat:getY())
+                """);
+    }
+
     private static void installCycleMod(Path serverLua) throws IOException {
         Files.writeString(serverLua.resolve("NpcCompanionCycle.lua"), """
                 local serverTick = 0
+                local writeTick = {}
                 Events.EveryOneMinute.Add(function() serverTick = serverTick + 1 end)
                 local function state(player)
                     return tostring(player:getStats():get(CharacterStat.THIRST)) .. " "
@@ -677,12 +1038,18 @@ class CompanionServerIT {
                     write = function(player, payload)
                         if payload ~= "fixture" then return nil end
                         player:getStats():set(CharacterStat.THIRST, 0.375)
+                        writeTick[player:getOnlineID()] = serverTick
                         if not player:getInventory():containsType("Pencil") then
                             player:getInventory():AddItem("Base.Pencil")
                         end
                         return state(player)
                     end,
-                    tick = function(player, payload) return tostring(serverTick) end
+                    tick = function(player, payload) return tostring(serverTick) end,
+                    readBack = function(player, payload)
+                        local writtenAt = writeTick[player:getOnlineID()]
+                        if writtenAt and serverTick <= writtenAt then return "" end
+                        return state(player)
+                    end
                 }}
                 """);
         var clientLua = Files.createDirectories(serverLua.resolveSibling("shared"));
@@ -718,6 +1085,9 @@ class CompanionServerIT {
                         step = "tick"
                     elseif command == "tick" and args.accepted and tonumber(args.payload) > 0 then
                         print("NPC_FIXTURE_CLIENT_SERVER_TICK " .. args.payload)
+                        step = "readBack"
+                    elseif command == "readBack" and args.accepted and args.payload ~= "" then
+                        print("NPC_FIXTURE_CLIENT_READ_BACK " .. args.payload)
                         step = "done"
                     end
                 end)

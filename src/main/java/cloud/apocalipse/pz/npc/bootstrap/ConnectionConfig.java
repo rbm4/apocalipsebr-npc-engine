@@ -25,13 +25,14 @@ public record ConnectionConfig(String host, int port, int localPort, String user
     }
 
     public enum CompanionBehavior {
-        ROAM, DOOR_PROBE;
+        ROAM, DOOR_PROBE, ALIFE;
 
         static CompanionBehavior fromEnvironment(Map<String, String> env) {
             return switch (env.getOrDefault("NPC_COMPANION_BEHAVIOR", "roam")) {
                 case "roam" -> ROAM;
                 case "door-probe" -> DOOR_PROBE;
-                default -> throw new IllegalArgumentException("NPC_COMPANION_BEHAVIOR must be roam or door-probe");
+                case "alife" -> ALIFE;
+                default -> throw new IllegalArgumentException("NPC_COMPANION_BEHAVIOR must be roam, door-probe or alife");
             };
         }
     }

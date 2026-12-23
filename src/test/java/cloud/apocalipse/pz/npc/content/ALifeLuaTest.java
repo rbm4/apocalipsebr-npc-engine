@@ -1,0 +1,259 @@
+package cloud.apocalipse.pz.npc.content;
+
+import java.nio.file.Path;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
+
+class ALifeLuaTest {
+    @Test void loadsUpstreamDecisionLoop() throws Exception {
+        var lua = runtime();
+        assertNotNull(lua.require("ProjectALife/Decisions/ALifeDecisionLoop"));
+    }
+
+    @Test void fullLoopSchedulesPatrolAndSettlesLedger() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local goal, status, starts = nil, "idle", 0
+                local brain = create("bot", 100, 100, 0, {
+                    start = function(x, y, z) goal = {x=x,y=y,z=z}; status="running"; starts=starts+1; return true end,
+                    status = function() return status end,
+                    cancel = function() status="failed"; return true end,
+                })
+                local state = brain.tick(1000, observed(100,100,0,0.6), 5)
+                assert(state.kind == "movement" and state.intent == "patrol", tostring(state.kind)..":"..tostring(state.intent))
+                assert(goal ~= nil and starts == 1)
+                assert(ProjectALife.DecisionLoop.states.bot == state)
+                assert(ProjectALife.ActorRegistry.read("bot").activity == "moving")
+                local endurance = ProjectALife.Endurance.snapshot("bot")
+                assert(endurance.value == endurance.maximum * 0.6)
+                status = "complete"
+                state = brain.tick(1200, observed(goal.x,goal.y,goal.z,0.6), 5)
+                assert(state.kind == "idle" and starts == 1)
+                brain.close()
+                assert(ProjectALife.DecisionLoop.states.bot == nil)
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "full-decision-loop-test"));
+    }
+
+    @Test void observedThreatInterruptsPatrolAndUsesUpstreamRetreat() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local goal, status, cancellations, pace = nil, "idle", 0, nil
+                local brain = create("bot", 100, 100, 0, {
+                    start = function(x, y, z, speed) goal = {x=x,y=y,z=z}; status="running"; pace=speed; return true end,
+                    status = function() return status end,
+                    cancel = function() cancellations=cancellations+1; status="failed"; return true end,
+                    setPace = function(speed) pace=speed; return true end,
+                })
+                assert(brain.tick(500, nil, nil) == nil and goal == nil)
+                local state = brain.tick(1000, observed(100,100,0,0.6), 5)
+                assert(state.kind == "movement")
+                local contact = {identity="z:42:10", id=42, zombie=true, x=101,y=100,z=0}
+                local sample = observed(100,100,0,0.6,{contact})
+                sample.health, sample.bleedingParts = 0.75, 1
+                state = brain.tick(2100, sample, 12)
+                assert(state.kind == "retreat", tostring(state.kind)..":"..tostring(state.intent))
+                assert(pace == "sprint")
+                assert(cancellations == 1 and goal.x < 100)
+                assert(ProjectALife.Survival.disengagements.bot ~= nil)
+                local snapshot, age = brain.observed()
+                assert(snapshot.health == 0.75 and snapshot.bleedingParts == 1 and age == 12)
+                assert(brain.tick(2200, nil, nil) == nil and brain.observed() == nil and cancellations == 1)
+                state = brain.tick(5000, sample, 5)
+                assert(state.kind == "retreat" and pace == "run")
+                state = brain.tick(5100, observed(100,100,0,0.6), 5)
+                assert(state.kind ~= "retreat" and cancellations == 2)
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "full-loop-threat-test"));
+    }
+
+    @Test void patrolSneakIntentAndModerateThreatChooseSupportedGaits() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                ProjectALife.SneakProfile.frequency = function() return 100 end
+                local pace
+                local brain = create("bot", 100, 100, 0, {
+                    start = function(_, _, _, chosen) pace = chosen; return true end,
+                    status = function() return "running" end,
+                    cancel = function() return true end,
+                })
+                assert(brain.tick(1000, observed(100,100,0,0.7), 5).intent == "patrol")
+                assert(pace == "sneak")
+                local contact = {identity="z:42:10", id=42, zombie=true, x=104.5,y=100,z=0}
+                assert(brain.tick(2100, observed(100,100,0,0.7,{contact}), 5).kind == "retreat")
+                assert(pace == "run")
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "policy-gaits-test"));
+    }
+
+    @Test void fullLoopCancelsOrdersAndSettlesFailedRoutes() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local status, cancellations, starts = "idle", 0, 0
+                local brain = create("bot",100,100,0,{
+                    start = function() starts=starts+1; status="running"; return true end,
+                    status = function() return status end,
+                    cancel = function() cancellations=cancellations+1; status="failed"; return true end,
+                })
+                local state = brain.tick(1000, observed(100,100,0,0.4), 5)
+                local first = state.action
+                assert(first.status == "running")
+                status = "failed"
+                state = brain.tick(1200, observed(100,100,0,0.4), 5)
+                assert(first.status == "failed" and state.kind == "idle")
+                assert(starts == 1)
+                state = brain.tick(20000, observed(100,100,0,0.4), 5)
+                assert(state.kind == "movement" and starts == 2)
+                local second = state.action
+                assert(brain.order("hold",{x=100,y=100,z=0},nil))
+                assert(second.status == "cancelled" and cancellations == 1)
+                state = brain.tick(20200, observed(100,100,0,0.4), 5)
+                assert(state.kind == "idle" and state.intent == "hold_position")
+                assert(starts == 2)
+                local endurance = ProjectALife.Endurance.snapshot("bot")
+                assert(endurance.value == endurance.maximum * 0.4)
+                brain.close()
+                assert(ProjectALife.Watchdog.bindings.bot == nil)
+                assert(ProjectALife.DecisionLoop.states.bot == nil)
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "full-loop-order-and-failure-test"));
+    }
+
+    @Test void rejectedPatrolGoalAdvancesUpstreamPatrolPoint() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local first, second
+                local brain = create("bot",100,100,0,{
+                    start = function(x,y,z)
+                        if first == nil then first={x=x,y=y}; return false end
+                        second={x=x,y=y}; return true
+                    end,
+                    status = function() return "running" end,
+                    cancel = function() return true end,
+                })
+                local state = brain.tick(1000, observed(100,100,0,1), 5)
+                assert(state.kind == "idle" and first ~= nil)
+                state = brain.tick(3100, observed(100,100,0,1), 5)
+                assert(state.kind == "movement" and second ~= nil)
+                assert(first.x ~= second.x or first.y ~= second.y)
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "full-loop-rejected-patrol-test"));
+    }
+
+    private ALifeLua runtime() throws Exception {
+        return new ALifeLua(Path.of(System.getProperty("pz.it.home"), "stdlib.lua"));
+    }
+
+    // Upstream modules use pcall when probing shell APIs. A successful decision must
+    // also avoid recurring protected-call failures, which native Kahlua logs.
+    private void captureProtectedErrors(ALifeLua lua) throws Exception {
+        lua.evaluate("""
+                local original = pcall
+                caught = {}
+                local function report(...)
+                    if not select(1, ...) then
+                        caught[#caught+1] = tostring(select(2,...)) .. " :: " .. tostring(select(3,...))
+                    end
+                    return ...
+                end
+                pcall = function(...) return report(original(...)) end
+                function observed(x,y,z,endurance,contacts)
+                    return {x=x,y=y,z=z,health=1,endurance=endurance,alive=true,
+                        complete=true,contacts=contacts or {},generation="7"}
+                end
+                """, "capture-protected-errors");
+    }
+
+    @Test void bundledOrderModuleControlsHeadlessDecision() throws Exception {
+        var lua = runtime();
+        lua.require("HeadlessNPC/Bootstrap");
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/Bootstrap"
+                local decide = create("bot")
+                local move = decide(1000, 10, 11, 0, 14, 15, 0)
+                assert(move.kind == "moving" and move.intent == "move")
+                assert(move.target.x == 14 and move.target.y == 15 and move.target.z == 0)
+                local hold = decide(2000, 14, 15, 0, nil, nil, 0)
+                assert(hold.kind == "idle" and hold.intent == "hold_position")
+                assert(hold.cooldownUntilMs == 3000)
+                ProjectALife.ModuleRegistry.setEnabled("orders", false)
+                assert(decide(3000, 10, 11, 0, 14, 15, 0) == nil)
+                return true
+                """, "headless-orders-test"));
+    }
+
+    @Test void nativeForkRejectsStaleOrdersAndUsesFollowDistance() throws Exception {
+        var lua = runtime();
+        lua.require("ProjectALife/Behaviours/ALifeModuleOrders");
+        assertEquals(true, lua.evaluate("""
+                local registry = ProjectALife.ModuleRegistry
+                local actor = {uid = "bot", generation = 3, memory = {}}
+                local shell = {getX = function() return 0 end, getY = function() return 0 end}
+                local order = {generation = 2, kind = "follow"}
+                local context = { now = 100, orders = {bot = order},
+                    orderedTarget = function() return {x = 10, y = 0, z = 0} end,
+                    startMovement = function(_, _, _, _, options) return options end }
+                assert(registry.evaluate("decision", actor, shell, context) == nil)
+                order.generation = 3
+                order.untilMs = 100
+                assert(registry.evaluate("decision", actor, shell, context) == nil)
+                assert(context.orders.bot == nil)
+                order.untilMs = nil
+                context.orders.bot = order
+                local result = registry.evaluate("decision", actor, shell, context)
+                assert(result.pace == "run" and result.followCatchup == true)
+                context.orderedTarget = function() return {x = 2, y = 0, z = 0} end
+                assert(registry.evaluate("decision", actor, shell, context).pace == "walk")
+                return true
+                """, "upstream-orders-test"));
+    }
+
+    @Test void patrolRestAndNeedsAlgorithmsExecuteFromFork() throws Exception {
+        var lua = runtime();
+        lua.require("ProjectALife/Behaviours/ALifeModulePatrolRest");
+        lua.require("ProjectALife/Companions/ALifeCompanionRules");
+        assertEquals(true, lua.evaluate("""
+                local rest = ProjectALife.ModulePatrolRest
+                local due, reason = rest.due(1, 100, false, 0)
+                assert(not due and reason == "fight_fresh")
+                due, reason = rest.due(4, nil, false, 0)
+                assert(due and reason == "scheduled")
+                assert(math.abs(rest.lengthHours(0) - 20/60) < 0.0001)
+                local needs = ProjectALife.CompanionRules
+                local state = { needs = { hunger = 50, thirst = 45, fatigue = 60, stress = 25, atHours = 1 } }
+                local next = needs.needsAt(state, 3, false)
+                assert(next.hunger == 58 and next.thirst == 58 and next.fatigue == 69 and next.stress == 7)
+                assert(needs.needWish(next) == "drink")
+                local sleeping = needs.needsAt(state, 3, true)
+                assert(sleeping.fatigue == 32)
+                return true
+                """, "upstream-algorithms-test"));
+    }
+
+    @Test void isolatedAndMissingModulesAreExplicit() throws Exception {
+        var first = runtime();
+        var second = runtime();
+        first.require("HeadlessNPC/Bootstrap");
+        assertEquals(true, second.evaluate("return ProjectALife == nil", "isolation-test"));
+        assertThrows(java.io.IOException.class, () -> first.require("../ProjectALife"));
+        assertThrows(java.io.IOException.class, () -> first.require("ProjectALife/Missing"));
+    }
+}

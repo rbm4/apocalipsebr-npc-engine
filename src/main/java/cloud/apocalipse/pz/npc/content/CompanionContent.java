@@ -5,6 +5,9 @@ import cloud.apocalipse.pz.npc.compatibility.GameBuild;
 import cloud.apocalipse.pz.npc.session.LoginSession;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -23,6 +26,8 @@ public final class CompanionContent implements AutoCloseable {
     private final Path cache;
     private final Wire.ContentOffer offer;
     private final Path archive;
+    private final Path partial;
+    private final Path downloadLock;
     private Path runtimeCache;
     private boolean loading;
     private boolean closed;
@@ -31,27 +36,104 @@ public final class CompanionContent implements AutoCloseable {
         this.cache = Files.createDirectories(cache);
         this.offer = offer;
         archive = Files.createDirectories(cache.resolve("archives")).resolve(offer.digest() + ".zip");
+        partial = archive.resolveSibling(offer.digest() + ".part");
+        downloadLock = archive.resolveSibling(offer.digest() + ".lock");
     }
 
     public boolean cached() throws IOException {
-        return Files.isRegularFile(archive) && Files.size(archive) == offer.size()
-                && GameBuild.sha256(archive).equals(offer.digest());
+        return verified(archive);
     }
 
-    public Path temporaryArchive() throws IOException {
-        return Files.createTempFile(archive.getParent(), "download-", ".part");
+    private boolean verified(Path path) throws IOException {
+        return Files.isRegularFile(path) && Files.size(path) == offer.size()
+                && GameBuild.sha256(path).equals(offer.digest());
     }
 
-    public void install(Path partial) throws IOException {
-        if (Files.size(partial) != offer.size() || !GameBuild.sha256(partial).equals(offer.digest())) {
-            throw new IOException("Downloaded companion content does not match its SHA-256 offer");
+    /** Retain complete blocks across process exits. A torn last block is downloaded again. */
+    public long resumeOffset() throws IOException, InterruptedException {
+        return locked(() -> cached() ? offer.size() : alignedPartialSize());
+    }
+
+    public long append(long offset, byte[] bytes) throws IOException, InterruptedException {
+        if (offset < 0 || offset >= offer.size() || offset % Wire.CONTENT_BLOCK_SIZE != 0
+                || bytes.length != Math.min(Wire.CONTENT_BLOCK_SIZE, offer.size() - offset)) {
+            throw new IOException("Invalid companion content block offset or length");
         }
+        return locked(() -> {
+            if (!Files.exists(partial) && cached()) return offer.size();
+            long current = alignedPartialSize();
+            // Another process may have advanced, installed or invalidated this digest while we fetched.
+            if (current != offset) return current;
+            try (var output = Files.newOutputStream(partial, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
+                output.write(bytes);
+            }
+            return offset + bytes.length;
+        });
+    }
+
+    /** Publish only a complete verified archive. An invalid prefix must be fetched afresh. */
+    public boolean finishDownload() throws IOException, InterruptedException {
+        return locked(() -> {
+            if (cached()) {
+                Files.deleteIfExists(partial);
+                return true;
+            }
+            if (alignedPartialSize() != offer.size()) return false;
+            if (!verified(partial)) {
+                Files.deleteIfExists(partial);
+                return false;
+            }
+            publishVerified();
+            return true;
+        });
+    }
+
+    private long alignedPartialSize() throws IOException {
+        if (!Files.exists(partial)) return 0;
+        long size = Files.size(partial);
+        if (size == offer.size()) return size;
+        long aligned = size > offer.size() ? 0 : size - size % Wire.CONTENT_BLOCK_SIZE;
+        if (size != aligned) {
+            try (var channel = FileChannel.open(partial, StandardOpenOption.WRITE)) {
+                channel.truncate(aligned);
+            }
+        }
+        return aligned;
+    }
+
+    private void publishVerified() throws IOException {
         try {
             Files.move(partial, archive, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException moveFailure) {
             // Another engine sharing this cache may already have installed the same verified artifact.
             if (!cached()) throw moveFailure;
             Files.deleteIfExists(partial);
+        }
+    }
+
+    @FunctionalInterface
+    private interface DiskOperation<T> {
+        T execute() throws IOException;
+    }
+
+    private <T> T locked(DiskOperation<T> operation) throws IOException, InterruptedException {
+        // Keep the lock file itself stable so every process coordinates on the same filesystem object.
+        try (var channel = FileChannel.open(downloadLock, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+            while (true) {
+                if (Thread.interrupted()) throw new InterruptedException("Content cache operation interrupted");
+                FileLock lock = null;
+                try {
+                    lock = channel.tryLock();
+                } catch (OverlappingFileLockException busy) {
+                    // Another engine thread in this JVM has the same digest lock.
+                }
+                if (lock != null) {
+                    try (FileLock held = lock) {
+                        return operation.execute();
+                    }
+                }
+                Thread.sleep(50);
+            }
         }
     }
 

@@ -1,0 +1,280 @@
+package cloud.apocalipse.pz.npc.session;
+
+import cloud.apocalipse.pz.companion.ObservationWire;
+import cloud.apocalipse.pz.companion.ActionWire;
+import cloud.apocalipse.pz.companion.Wire;
+import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.PathTarget;
+import cloud.apocalipse.pz.npc.content.ALifeLua;
+import cloud.apocalipse.pz.npc.transport.MovementTransport;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.function.Predicate;
+import se.krka.kahlua.vm.JavaFunction;
+import se.krka.kahlua.vm.KahluaTable;
+import zombie.GameTime;
+
+/** A-Life's scheduler and ledger choose actions; the companion transport owns execution. */
+final class ALifeBrain implements AutoCloseable {
+    private static final double[] RETREAT_SCALES = {1, 0.6, 0.35, 0.2};
+    private final WalkingSession walking;
+    private final ALifeLua lua;
+    private final KahluaTable runtime;
+    private final long started = System.nanoTime();
+    private final int floor;
+    private boolean routeActive;
+    private boolean stopRequested;
+    private Wire.Gait requestedGait = Wire.Gait.WALK;
+    private KahluaTable observation;
+    private long observationSentAt;
+    private String contactIdentity;
+    private String routeStatus = "idle";
+    private String lastState = "";
+    private long nextOperation;
+    private ActionWire.Request activeDoor;
+    private volatile ActionWire.Request queuedDoor;
+
+    ALifeBrain(WalkingSession walking) throws IOException {
+        this.walking = walking;
+        var actor = walking.actor();
+        floor = actor.getZi();
+        lua = new ALifeLua(Path.of("stdlib.lua"));
+        var callbacks = lua.table();
+        callbacks.rawset("start", (JavaFunction) (frame, count) -> frame.push(count == 4
+                && frame.get(0) instanceof Double x && frame.get(1) instanceof Double y
+                && frame.get(2) instanceof Double z && frame.get(3) instanceof String pace && start(x, y, z, pace)));
+        callbacks.rawset("setPace", (JavaFunction) (frame, count) ->
+                frame.push(count == 1 && frame.get(0) instanceof String pace && setPace(pace)));
+        callbacks.rawset("status", (JavaFunction) (frame, count) -> frame.push(routeStatus));
+        callbacks.rawset("cancel", (JavaFunction) (frame, count) -> {
+            cancel();
+            return frame.push(true);
+        });
+        callbacks.rawset("retreatTarget", (JavaFunction) (frame, count) -> frame.push(
+                count == 4 && frame.get(0) instanceof Double x && frame.get(1) instanceof Double y
+                        && frame.get(2) instanceof Double threatX && frame.get(3) instanceof Double threatY
+                        ? retreatTarget(x, y, threatX, threatY) : null));
+        runtime = (KahluaTable) lua.call(lua.require("HeadlessNPC/DecisionRuntime"),
+                actor.getUsername(), (double) actor.getX(), (double) actor.getY(), (double) floor, callbacks,
+                GameTime.getInstance().getWorldAgeHours(), (double) GameTime.getInstance().getMonth(),
+                (double) GameTime.getInstance().getNightsSurvived(), (double) GameTime.getInstance().getTimeOfDay());
+        LoginSession.event("ALIFE_READY", Short.toString(actor.getOnlineID()));
+        LoginSession.event("ALIFE_DECISION_LOOP_READY");
+        LoginSession.event("ENGINE_READY");
+    }
+
+    private static Wire.Gait routeGait(String pace) {
+        return switch (pace) {
+            case "walk" -> Wire.Gait.WALK;
+            case "run" -> Wire.Gait.RUN;
+            case "sprint" -> Wire.Gait.SPRINT;
+            case "sneak" -> Wire.Gait.SNEAK;
+            default -> null;
+        };
+    }
+
+    private boolean start(double x, double y, double z, String pace) {
+        var gait = routeGait(pace);
+        if (gait == null) return false;
+        if (!Double.isFinite(x) || !Double.isFinite(y) || z != floor || walking.moving()) return false;
+        var actor = walking.actor();
+        if (Math.hypot(x - actor.getX(), y - actor.getY()) > 24) return false;
+        // Snap only to nearby walkable destinations. Java checks geometry and the server validates motion.
+        var target = reachableTarget(x, y, 2, ignored -> true);
+        if (target == null) return false;
+        walking.start(target, gait);
+        requestedGait = gait;
+        routeActive = true;
+        routeStatus = "running";
+        LoginSession.event("ALIFE_MOVE_STARTED", target.x() + " " + target.y() + " " + floor);
+        return true;
+    }
+
+    private boolean setPace(String pace) {
+        var gait = routeGait(pace);
+        if (gait == null || !routeActive || !walking.moving()) return false;
+        if (gait != requestedGait) {
+            // Flush the old gait before publishing any displacement under a different speed limit.
+            requestedGait = gait;
+            walking.companionPace(gait);
+            stopRequested = true;
+        }
+        return true;
+    }
+
+    private KahluaTable retreatTarget(double x, double y, double threatX, double threatY) {
+        if (walking.moving()) return null;
+        var actor = walking.actor();
+        double dx = x - actor.getX(), dy = y - actor.getY();
+        double length = Math.hypot(dx, dy);
+        double separation = Math.hypot(actor.getX() - threatX, actor.getY() - threatY);
+        if (!Double.isFinite(length) || !Double.isFinite(separation) || length < 0.1 || length > 24) return null;
+        // Preserve A-Life's retreat bearing when the full destination falls behind a wall or
+        // outside walkable geometry. Every fallback endpoint increases separation.
+        Predicate<PathTarget> farther = tile ->
+                Math.hypot(tile.x() + 0.5 - threatX, tile.y() + 0.5 - threatY) > separation + 0.5;
+        PathTarget target = null;
+        for (double scale : RETREAT_SCALES) {
+            target = reachableTarget(actor.getX() + dx * scale, actor.getY() + dy * scale, 1, farther);
+            if (target != null) break;
+        }
+        if (target == null) target = reachableTarget(actor.getX(), actor.getY(), 2, farther);
+        if (target == null) return null;
+        var point = lua.table();
+        point.rawset("x", target.x() + 0.5);
+        point.rawset("y", target.y() + 0.5);
+        point.rawset("z", (double) floor);
+        return point;
+    }
+
+    private PathTarget reachableTarget(double x, double y, int maxRadius, Predicate<PathTarget> allowed) {
+        var actor = walking.actor();
+        int tileX = (int) Math.floor(x), tileY = (int) Math.floor(y);
+        for (int radius = 0; radius <= maxRadius; radius++) {
+            for (int dy = -radius; dy <= radius; dy++) {
+                for (int dx = -radius; dx <= radius; dx++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dy)) != radius) continue;
+                    var target = new PathTarget(tileX + dx, tileY + dy);
+                    if (target.x() == actor.getXi() && target.y() == actor.getYi()) continue;
+                    if (allowed.test(target) && walking.canReach(target)) return target;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void cancel() {
+        cancelDoor();
+        if (routeActive || walking.moving()) {
+            walking.cancel();
+            routeActive = false;
+            routeStatus = "failed";
+            stopRequested = true;
+            LoginSession.event("ALIFE_MOVE_CANCELLED", lastState);
+        }
+    }
+
+    private void cancelDoor() {
+        if (activeDoor == null) return;
+        LoginSession.event("ALIFE_DOOR_CANCELLED", Long.toString(activeDoor.operation()));
+        queuedDoor = null;
+        activeDoor = null;
+    }
+
+    boolean hasQueuedDoor() { return queuedDoor != null; }
+
+    ActionWire.Request dispatchDoor() {
+        var request = queuedDoor;
+        if (request == null) return null;
+        if (!request.door().equals(walking.waitingDoor())) {
+            cancelDoor();
+            return null;
+        }
+        queuedDoor = null;
+        LoginSession.event("ALIFE_DOOR_RUNNING", Long.toString(request.operation()));
+        return request;
+    }
+
+    void confirmDoor(ActionWire.Request request, boolean completed) {
+        if (request != activeDoor) return;
+        activeDoor = null;
+        boolean resumed = walking.settleRouteDoor(completed);
+        LoginSession.event(resumed ? "ALIFE_DOOR_COMPLETED" : "ALIFE_DOOR_FAILED", Long.toString(request.operation()));
+    }
+
+    void observe(ObservationWire.Snapshot snapshot, String generation, long sentAt) {
+        observationSentAt = sentAt;
+        observation = null;
+        if (snapshot == null || System.nanoTime() - sentAt >= ObservationWire.MAX_AGE_MS * 1_000_000L) return;
+        var sample = lua.table();
+        sample.rawset("generation", generation);
+        sample.rawset("x", (double) snapshot.x());
+        sample.rawset("y", (double) snapshot.y());
+        sample.rawset("z", (double) snapshot.z());
+        sample.rawset("health", (double) snapshot.health());
+        sample.rawset("endurance", (double) snapshot.endurance());
+        sample.rawset("alive", snapshot.alive());
+        sample.rawset("asleep", snapshot.asleep());
+        sample.rawset("onFloor", snapshot.onFloor());
+        sample.rawset("gait", snapshot.gait().name().toLowerCase(java.util.Locale.ROOT));
+        sample.rawset("complete", snapshot.complete());
+        sample.rawset("woundedParts", (double) snapshot.woundedParts());
+        sample.rawset("bleedingParts", (double) snapshot.bleedingParts());
+        var contacts = lua.table();
+        ObservationWire.Contact closest = null;
+        int index = 1;
+        for (var contact : snapshot.contacts()) {
+            var view = lua.table();
+            view.rawset("identity", contact.identity());
+            view.rawset("id", (double) contact.id());
+            view.rawset("kind", contact.kind().name());
+            view.rawset("zombie", contact.zombie());
+            view.rawset("x", (double) contact.x());
+            view.rawset("y", (double) contact.y());
+            view.rawset("z", (double) contact.z());
+            contacts.rawset((double) index++, view);
+            if (closest == null && contact.zombie()) closest = contact;
+        }
+        sample.rawset("contacts", contacts);
+        observation = sample;
+        if (closest != null) {
+            String identity = closest.identity() + " " + closest.kind();
+            if (!identity.equals(contactIdentity)) LoginSession.event("ALIFE_CONTACT", identity);
+            contactIdentity = identity;
+        } else if (snapshot.complete() && contactIdentity != null) {
+            LoginSession.event("ALIFE_CONTACT_CLEARED", contactIdentity);
+            contactIdentity = null;
+        }
+    }
+
+    void tick(MovementTransport transport, MovementTransport stop, boolean awaitingStop, boolean movementConfirmed) throws IOException {
+        var actor = walking.actor();
+        if (actor.getZi() != floor || actor.getCurrentSquare() == null) {
+            cancel();
+        } else {
+            if (routeActive && walking.finished()) {
+                cancelDoor();
+                routeActive = false;
+                routeStatus = walking.arrived() ? "complete" : "failed";
+                LoginSession.event("ALIFE_MOVE_FINISHED", walking.arrived() ? "SUCCEEDED" : "FAILED");
+            }
+            long now = System.nanoTime();
+            double age = (now - observationSentAt) / 1_000_000.0;
+            var fresh = age < ObservationWire.MAX_AGE_MS ? observation : null;
+            var clock = GameTime.getInstance();
+            Object result = lua.call(runtime.rawget("tick"), (now - started) / 1_000_000.0, fresh,
+                    fresh == null ? null : age, clock.getWorldAgeHours(), (double) clock.getMonth(),
+                    (double) clock.getNightsSurvived(), (double) clock.getTimeOfDay());
+            if (result instanceof KahluaTable state) {
+                String decision = state.rawget("kind") + " " + state.rawget("intent");
+                if (!decision.equals(lastState)) {
+                    lastState = decision;
+                    LoginSession.event("ALIFE_STATE", decision);
+                }
+            }
+        }
+        if (stopRequested) {
+            stopRequested = false;
+            walking.publishStationary(stop);
+        } else if (!awaitingStop) {
+            if (movementConfirmed && activeDoor == null && walking.waitingDoor() != null) {
+                var door = walking.waitingDoor();
+                activeDoor = new ActionWire.Request(++nextOperation, door);
+                queuedDoor = activeDoor;
+                LoginSession.event("ALIFE_DOOR_QUEUED", activeDoor.operation() + " "
+                        + door.x() + " " + door.y() + " " + door.z() + " " + door.index());
+            }
+            walking.tick(transport);
+        }
+    }
+
+    @Override public void close() {
+        try {
+            lua.call(runtime.rawget("close"));
+        } catch (IOException failure) {
+            LoginSession.event("ALIFE_CLEANUP_FAILED", failure.getMessage());
+        } finally {
+            cancel();
+            LoginSession.event("ALIFE_RELEASED");
+        }
+    }
+}

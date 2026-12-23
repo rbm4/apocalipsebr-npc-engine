@@ -1,11 +1,15 @@
 package cloud.apocalipse.pz.npc.integration;
 
+import cloud.apocalipse.pz.companion.Wire;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.ServerSocket;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 
@@ -16,6 +20,7 @@ final class CompanionTestIngress implements AutoCloseable {
     private final InetSocketAddress upstream;
     private final Set<Socket> peers = ConcurrentHashMap.newKeySet();
     private final Thread acceptor;
+    private final AtomicBoolean interruptDownload = new AtomicBoolean();
 
     CompanionTestIngress(SSLContext tls, int upstreamPort) throws IOException {
         upstream = new InetSocketAddress("127.0.0.1", upstreamPort);
@@ -26,6 +31,9 @@ final class CompanionTestIngress implements AutoCloseable {
     }
 
     int port() { return listener.getLocalPort(); }
+
+    /** The next connection receives its first block, then loses transport before its second fetch. */
+    void interruptNextDownload() { interruptDownload.set(true); }
 
     private void accept() {
         while (!listener.isClosed()) {
@@ -50,7 +58,8 @@ final class CompanionTestIngress implements AutoCloseable {
             client.startHandshake();
             backend.connect(upstream, 5_000);
             backend.setSoTimeout(25_000);
-            Thread.ofPlatform().daemon().name("fixture-ingress-request").start(() -> forwardRequests(client, backend));
+            boolean interrupt = interruptDownload.getAndSet(false);
+            Thread.ofPlatform().daemon().name("fixture-ingress-request").start(() -> forwardRequests(client, backend, interrupt));
             backend.getInputStream().transferTo(client.getOutputStream());
         } catch (IOException disconnected) {
             // Authentication rejection and peer shutdown are part of the fixture.
@@ -60,9 +69,10 @@ final class CompanionTestIngress implements AutoCloseable {
         }
     }
 
-    private void forwardRequests(SSLSocket client, Socket backend) {
+    private void forwardRequests(SSLSocket client, Socket backend, boolean interrupt) {
         try {
-            client.getInputStream().transferTo(backend.getOutputStream());
+            if (interrupt) forwardUntilSecondFetch(client, backend);
+            else client.getInputStream().transferTo(backend.getOutputStream());
             backend.shutdownOutput();
         } catch (IOException disconnected) {
             try {
@@ -70,6 +80,20 @@ final class CompanionTestIngress implements AutoCloseable {
             } catch (IOException ignored) {
                 // The peer is already being discarded.
             }
+        }
+    }
+
+    private void forwardUntilSecondFetch(SSLSocket client, Socket backend) throws IOException {
+        var input = new DataInputStream(client.getInputStream());
+        var output = new DataOutputStream(backend.getOutputStream());
+        int fetches = 0;
+        while (true) {
+            var frame = Wire.readHeader(input);
+            var payload = Wire.payload(input, frame).readAllBytes();
+            if (frame.kind() == Wire.Kind.CONTENT_FETCH && ++fetches == 2) {
+                throw new IOException("Fixture interrupted the second content fetch");
+            }
+            Wire.send(output, frame.kind(), frame.generation(), frame.request(), payload);
         }
     }
 

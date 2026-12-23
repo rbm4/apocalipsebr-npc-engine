@@ -1,9 +1,12 @@
 package cloud.apocalipse.pz.npc.transport;
 
 import cloud.apocalipse.pz.companion.Wire;
+import cloud.apocalipse.pz.companion.ActionWire;
 import cloud.apocalipse.pz.companion.ModWire;
+import cloud.apocalipse.pz.companion.ObservationWire;
 import cloud.apocalipse.pz.companion.ZombieWire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.Companion;
+import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.CompanionBehavior;
 import cloud.apocalipse.pz.npc.compatibility.GameBuild;
 import cloud.apocalipse.pz.npc.content.CompanionContent;
 import cloud.apocalipse.pz.npc.session.LoginSession;
@@ -16,7 +19,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.nio.file.Files;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -151,37 +153,13 @@ public final class CompanionConnection {
             Thread.sleep(1_000);
         }
         LoginSession.event("CONTENT_OFFERED", offer.digest(), Long.toString(offer.size()));
-        var content = new CompanionContent(config.cache(), offer);
+        var content = awaitContent(() -> new CompanionContent(config.cache(), offer), input, output, generation, contentDeadline);
         sessionContent = content;
         if (awaitContent(content::cached, input, output, generation, contentDeadline)) {
             LoginSession.event("CONTENT_CACHE_HIT", offer.digest());
         } else {
-            var partial = content.temporaryArchive();
-            try {
-                try (var file = Files.newOutputStream(partial)) {
-                    for (long offset = 0; offset < offer.size();) {
-                        checkContentDeadline(contentDeadline);
-                        var payload = new ByteArrayOutputStream();
-                        var request = new DataOutputStream(payload);
-                        request.writeUTF(offer.digest());
-                        request.writeLong(offset);
-                        var block = contentExchange(input, output, generation, CONTENT_FETCH, CONTENT_BYTES, payload.toByteArray());
-                        byte[] bytes = block.readAllBytes();
-                        if (bytes.length != Math.min(Wire.CONTENT_BLOCK_SIZE, offer.size() - offset)) {
-                            throw new IOException("Invalid companion content block length");
-                        }
-                        file.write(bytes);
-                        offset += bytes.length;
-                        if (offset == bytes.length || offset == offer.size() || offset % (64L * 1024 * 1024) == 0) {
-                            LoginSession.event("CONTENT_PROGRESS", Long.toString(offset), Long.toString(offer.size()));
-                        }
-                    }
-                }
-                awaitContent(() -> { content.install(partial); return null; }, input, output, generation, contentDeadline);
-                LoginSession.event("CONTENT_DOWNLOADED", offer.digest());
-            } finally {
-                Files.deleteIfExists(partial);
-            }
+            download(content, offer, input, output, generation, contentDeadline);
+            LoginSession.event("CONTENT_DOWNLOADED", offer.digest());
         }
         var proof = awaitContent(content::load, input, output, generation, contentDeadline);
         var payload = new ByteArrayOutputStream();
@@ -198,6 +176,35 @@ public final class CompanionConnection {
         LoginSession.event("CONTENT_VALIDATED", offer.digest());
     }
 
+    private void download(CompanionContent content, Wire.ContentOffer offer, DataInputStream input,
+            DataOutputStream output, long generation, long contentDeadline) throws IOException, InterruptedException {
+        // The final digest detects a corrupted resumed prefix. Retry once with a fresh prefix.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            long offset = awaitContent(content::resumeOffset, input, output, generation, contentDeadline);
+            if (offset != 0) LoginSession.event("CONTENT_RESUMED", Long.toString(offset), Long.toString(offer.size()));
+            while (offset < offer.size()) {
+                checkContentDeadline(contentDeadline);
+                var payload = new ByteArrayOutputStream();
+                var request = new DataOutputStream(payload);
+                request.writeUTF(offer.digest());
+                request.writeLong(offset);
+                var block = contentExchange(input, output, generation, CONTENT_FETCH, CONTENT_BYTES, payload.toByteArray());
+                byte[] bytes = block.readAllBytes();
+                if (bytes.length != Math.min(Wire.CONTENT_BLOCK_SIZE, offer.size() - offset)) {
+                    throw new IOException("Invalid companion content block length");
+                }
+                long blockOffset = offset;
+                offset = awaitContent(() -> content.append(blockOffset, bytes), input, output, generation, contentDeadline);
+                if (offset == bytes.length || offset == offer.size() || offset % (64L * 1024 * 1024) == 0) {
+                    LoginSession.event("CONTENT_PROGRESS", Long.toString(offset), Long.toString(offer.size()));
+                }
+            }
+            if (awaitContent(content::finishDownload, input, output, generation, contentDeadline)) return;
+            LoginSession.event("CONTENT_DOWNLOAD_RETRY", offer.digest());
+        }
+        throw new IOException("Downloaded companion content does not match its SHA-256 offer");
+    }
+
     private <T> T awaitContent(Callable<T> work, DataInputStream input, DataOutputStream output, long generation,
             long contentDeadline) throws IOException, InterruptedException {
         // Keep the TLS session alive while hashing archives or initializing the native runtime.
@@ -211,6 +218,7 @@ public final class CompanionConnection {
                     arm(Wire.HEARTBEAT_MS);
                     exchange(input, output, generation, nextRequest++, PING, PONG);
                     arm(Wire.IDLE_MS);
+                    LoginSession.event("COMPANION_WORK_HEARTBEAT");
                 } catch (ExecutionException failure) {
                     if (failure.getCause() instanceof IOException io) throw io;
                     if (failure.getCause() instanceof LinkageError linkage) throw linkage;
@@ -237,6 +245,8 @@ public final class CompanionConnection {
             var frame = Wire.readHeader(input);
             if (!frame.matches(response, generation, request)
                     || response == ZOMBIE_RESULT && frame.size() > ZombieWire.RESULT_BYTES
+                    || response == OBSERVE_RESULT && frame.size() > ObservationWire.RESULT_BYTES
+                    || response == ACTOR_ACTION_RESULT && frame.size() > ActionWire.RESULT_BYTES
                     || response == MOD_RESULT && frame.size() > ModWire.MAX_RESULT_BYTES) {
                 throw new IOException("Invalid companion response to " + command);
             }
@@ -255,6 +265,8 @@ public final class CompanionConnection {
 
     private void maintain(DataInputStream input, DataOutputStream output, long generation, boolean persistent, boolean gameplay, boolean indefinite)
             throws IOException, InterruptedException {
+        var actorControl = gameplay && config.behavior() == CompanionBehavior.ALIFE
+                ? Wire.ActorControl.ALIFE : Wire.ActorControl.DEFAULT;
         long nextZombieExchange = System.nanoTime();
         boolean chunkDue = false;
         long finish = persistent ? Long.MAX_VALUE : System.nanoTime() + config.hold().toNanos();
@@ -267,7 +279,7 @@ public final class CompanionConnection {
             checkCycleTick();
             if (persistent && System.nanoTime() - nextActorPoll >= 0) {
                 arm(Wire.HEARTBEAT_MS);
-                var state = acquire(input, output, generation, nextRequest++);
+                var state = acquire(input, output, generation, nextRequest++, actorControl);
                 arm(Wire.IDLE_MS);
                 if (state.status() == Wire.ActorStatus.UNAVAILABLE) {
                     throw new IOException("The dedicated server could not admit the companion actor");
@@ -286,7 +298,7 @@ public final class CompanionConnection {
                         var bytes = new ByteArrayOutputStream();
                         new DataOutputStream(bytes).writeShort(body.onlineId());
                         var baseline = contentExchange(input, output, generation, WORLD_BOOTSTRAP, WORLD_BASELINE, bytes.toByteArray());
-                        world = awaitContent(() -> new CompanionWorldSession(body, baseline), input, output, generation, worldDeadline);
+                        world = awaitContent(() -> new CompanionWorldSession(body, generation, baseline), input, output, generation, worldDeadline);
                     }
                     actor = state;
                 }
@@ -320,6 +332,17 @@ public final class CompanionConnection {
                             world.sweepStarted() + config.worldTimeout().toNanos());
                     bytes.reset();
                 }
+                if (world.hasQueuedAction()) {
+                    long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
+                    var action = awaitContent(world::dispatchAction, input, output, generation, ownerDeadline);
+                    if (action != null) {
+                        action.write(new DataOutputStream(bytes));
+                        var result = ActionWire.Result.read(contentExchange(input, output, generation,
+                                ACTOR_ACTION, ACTOR_ACTION_RESULT, bytes.toByteArray()));
+                        awaitContent(() -> { world.confirmAction(action, result); return null; }, input, output, generation, ownerDeadline);
+                        bytes.reset();
+                    }
+                }
                 var mod = world.pendingMod();
                 if (mod != null) {
                     mod.write(new DataOutputStream(bytes));
@@ -331,13 +354,21 @@ public final class CompanionConnection {
                 // At most one background exchange between movement opportunities. Alternate
                 // zombies and chunks when both are due, even under sustained movement traffic.
                 if (!chunkDue && gameplay && cycleTick != null && System.nanoTime() - nextZombieExchange >= 0) {
-                    long sentAt = System.nanoTime();
                     long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
                     var report = awaitContent(world::zombieReport, input, output, generation, ownerDeadline);
                     report.write(new DataOutputStream(bytes));
-                    var response = contentExchange(input, output, generation, ZOMBIE_EXCHANGE, ZOMBIE_RESULT, bytes.toByteArray());
-                    var result = ZombieWire.Result.read(response);
-                    awaitContent(() -> { world.applyZombies(result, sentAt); return null; }, input, output, generation, ownerDeadline);
+                    long sentAt = System.nanoTime();
+                    if (actorControl == Wire.ActorControl.ALIFE) {
+                        var result = ObservationWire.Exchange.read(contentExchange(input, output, generation,
+                                OBSERVE_EXCHANGE, OBSERVE_RESULT, bytes.toByteArray()));
+                        awaitContent(() -> { world.applyObservation(result, generation, sentAt); return null; },
+                                input, output, generation, ownerDeadline);
+                    } else {
+                        var result = ZombieWire.Result.read(contentExchange(input, output, generation,
+                                ZOMBIE_EXCHANGE, ZOMBIE_RESULT, bytes.toByteArray()));
+                        awaitContent(() -> { world.applyZombies(result, sentAt); return null; },
+                                input, output, generation, ownerDeadline);
+                    }
                     nextZombieExchange = sentAt + TimeUnit.MILLISECONDS.toNanos(200);
                     chunkDue = true;
                 } else {
@@ -392,8 +423,8 @@ public final class CompanionConnection {
     }
 
     private static Wire.ActorState acquire(DataInputStream input, DataOutputStream output, long generation,
-            long request) throws IOException {
-        Wire.send(output, ACTOR_ACQUIRE, generation, request);
+            long request, Wire.ActorControl actorControl) throws IOException {
+        actorControl.acquire(output, generation, request);
         var frame = Wire.readHeader(input);
         if (!frame.matches(ACTOR_STATE, generation, request)) {
             throw new IOException("Invalid companion response to " + ACTOR_ACQUIRE);

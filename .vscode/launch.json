@@ -21,7 +21,7 @@
                 "NPC_TRANSPORT": "companion",
                 "NPC_HOST": "127.0.0.1",
                 "NPC_PORT": "16271",
-                "NPC_CACHE_DIR": "${env:LOCALAPPDATA}/ApocBR/NpcCompanion/content-cache",
+                "NPC_CACHE_DIR": "Z:/ApocBR/NpcCompanion/content-cache",
                 "NPC_HOLD_SECONDS": "10"
             }
         },
@@ -45,8 +45,9 @@
                 "NPC_TRANSPORT": "companion",
                 "NPC_HOST": "127.0.0.1",
                 "NPC_PORT": "16271",
-                "NPC_CACHE_DIR": "${env:LOCALAPPDATA}/ApocBR/NpcCompanion/content-cache",
-                "NPC_HOLD_SECONDS": "0"
+                "NPC_CACHE_DIR": "Z:/ApocBR/NpcCompanion/content-cache",
+                "NPC_HOLD_SECONDS": "0",
+                "NPC_COMPANION_BEHAVIOR":"alife"
             }
         },
         {

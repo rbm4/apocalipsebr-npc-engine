@@ -1,0 +1,106 @@
+package cloud.apocalipse.pz.companion;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+
+/** Server observations are independent of the zombie simulation grants carried in the same reply. */
+public final class ObservationWire {
+    public static final int CONTACT_LIMIT = 16;
+    public static final int RADIUS = 5;
+    public static final int MAX_AGE_MS = 1250;
+    public static final int RESULT_BYTES = 2 + 24 + CONTACT_LIMIT * 19 + ZombieWire.RESULT_BYTES;
+    private static final int VERSION = 2;
+
+    private ObservationWire() { }
+
+    public enum Kind {
+        PLAYER, SERVER_ZOMBIE, CLIENT_ZOMBIE, LEASE_ZOMBIE, OTHER_LEASE_ZOMBIE
+    }
+
+    public record Contact(Kind kind, short id, int instance, float x, float y, float z) {
+        public boolean zombie() { return kind != Kind.PLAYER; }
+        public String identity() { return (zombie() ? "z:" : "p:") + id + ":" + instance; }
+    }
+
+    public record Snapshot(float x, float y, float z, float health, float endurance,
+                           boolean alive, boolean asleep, boolean onFloor, Wire.Gait gait, boolean complete,
+                           int woundedParts, int bleedingParts, List<Contact> contacts) {
+        public Snapshot { contacts = List.copyOf(contacts); }
+
+        private void write(DataOutputStream out) throws IOException {
+            out.writeFloat(x);
+            out.writeFloat(y);
+            out.writeFloat(z);
+            out.writeFloat(health);
+            out.writeFloat(endurance);
+            int flags = (alive ? 1 : 0) | (asleep ? 2 : 0) | (onFloor ? 4 : 0)
+                    | (complete ? 16 : 0) | (gait.ordinal() << 5);
+            out.writeByte(flags);
+            out.writeByte(woundedParts);
+            out.writeByte(bleedingParts);
+            out.writeByte(contacts.size());
+            for (var contact : contacts) {
+                out.writeByte(contact.kind().ordinal());
+                out.writeShort(contact.id());
+                out.writeInt(contact.instance());
+                out.writeFloat(contact.x());
+                out.writeFloat(contact.y());
+                out.writeFloat(contact.z());
+            }
+        }
+
+        private static Snapshot read(DataInputStream in, int version) throws IOException {
+            float x = in.readFloat(), y = in.readFloat(), z = in.readFloat();
+            float health = in.readFloat(), endurance = in.readFloat();
+            int flags = in.readUnsignedByte(), wounded = in.readUnsignedByte(), bleeding = in.readUnsignedByte();
+            int count = in.readUnsignedByte();
+            int gait = version == 1 ? ((flags & 8) == 0 ? 0 : 1) : flags >>> 5;
+            var gaits = Wire.Gait.values();
+            if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)
+                    || !ratio(health) || !ratio(endurance) || gait >= gaits.length
+                    || (version == 1 ? flags > 31 : (flags & 8) != 0) || count > CONTACT_LIMIT
+                    || wounded > 32 || bleeding > wounded || (flags & 1) == 0 && count != 0) {
+                throw new IOException("Invalid companion observation");
+            }
+            var contacts = new ArrayList<Contact>(count);
+            var identities = new HashSet<String>();
+            var kinds = Kind.values();
+            for (int i = 0; i < count; i++) {
+                int kind = in.readUnsignedByte();
+                if (kind >= kinds.length) throw new IOException("Unknown companion contact kind");
+                var contact = new Contact(kinds[kind], in.readShort(), in.readInt(),
+                        in.readFloat(), in.readFloat(), in.readFloat());
+                if (contact.id() < 0 || contact.z() != z
+                        || !(Math.hypot(contact.x() - x, contact.y() - y) <= RADIUS)
+                        || !identities.add(contact.identity())) throw new IOException("Invalid companion contact");
+                contacts.add(contact);
+            }
+            return new Snapshot(x, y, z, health, endurance, (flags & 1) != 0, (flags & 2) != 0,
+                    (flags & 4) != 0, gaits[gait], (flags & 16) != 0, wounded, bleeding, contacts);
+        }
+
+        private static boolean ratio(float value) { return value >= 0 && value <= 1; }
+    }
+
+    public record Exchange(ZombieWire.Result zombies, Snapshot snapshot) {
+        public void write(DataOutputStream out) throws IOException {
+            out.writeByte(VERSION);
+            out.writeByte(snapshot == null ? 0 : 1);
+            if (snapshot != null) snapshot.write(out);
+            zombies.write(out);
+        }
+
+        public static Exchange read(DataInputStream in) throws IOException {
+            int version = in.readUnsignedByte();
+            if (version != 1 && version != VERSION) throw new IOException("Unsupported companion observation version");
+            int present = in.readUnsignedByte();
+            if (present > 1) throw new IOException("Invalid companion observation status");
+            var snapshot = present == 1 ? Snapshot.read(in, version) : null;
+            return new Exchange(ZombieWire.Result.read(in), snapshot);
+        }
+    }
+}

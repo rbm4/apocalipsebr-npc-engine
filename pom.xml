@@ -41,6 +41,10 @@
     </dependencies>
     <build>
         <directory>${npc.build.directory}</directory>
+        <resources>
+            <resource><directory>src/main/resources</directory></resource>
+            <resource><directory>src/main/lua</directory><targetPath>lua</targetPath></resource>
+        </resources>
         <plugins>
             <plugin>
                 <artifactId>maven-compiler-plugin</artifactId>
@@ -49,6 +53,9 @@
             <plugin>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.5.4</version>
+                <configuration><systemPropertyVariables>
+                    <pz.it.home>${pz.it.home}</pz.it.home>
+                </systemPropertyVariables></configuration>
             </plugin>
             <plugin>
                 <artifactId>maven-jar-plugin</artifactId>

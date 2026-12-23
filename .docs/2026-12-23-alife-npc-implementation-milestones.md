@@ -1,0 +1,93 @@
+# A-Life NPC implementation milestones
+
+This plan sequences the [A-Life brain handoff](2026-12-23-alife-npc-brain-handoff.md) into independently verifiable changes for the headless NPC engine and the dedicated-server agent. The bundled A-Life Lua fork selects behavior, the headless Java engine runs the Lua scheduler and actuators on its session owner, and the dedicated server owns the companion body, validates requests and commits gameplay mutations.
+
+Implement one milestone at a time. Close each milestone with its acceptance evidence before starting the next. Keep upstream modules gated by the observations and actions verified for their supported contexts. The packaged patrol integration test is the starting baseline. Live retreat and native player physiology still have their own acceptance gates.
+
+## 1. Companion lease owns behavior
+
+**Scope.** In `apocalipsebr-zomboid-patches`, trace admission and release in `CompanionActors` through `ServerHumanFactory`. Represent headless control as part of the companion lifecycle for both persistent and account-free companions. Gate server autonomous activity and custom NPC physiology on control ownership. Audit movement and presentation hooks for competing behavior while preserving server-side zombie damage, presentation and persistence.
+
+**Done when.** Persistent and account-free companions have one decision owner, ordinary player and server NPC behavior passes regression checks, and disconnect or lease replacement retires the old owner. A packaged A-Life companion still patrols with server-accepted movement. Native physiology is implemented in milestone 6.
+
+**Verification.** Implemented through ActorAcquire control mode in both repos. The original B42.23.0 dedicated-server fixtures `bundledALifeDecisionLoopMovesAnAdmittedCompanion` and `bundledALifeDecisionLoopMovesAPersistentCompanion` both passed. Each completed an A-Life patrol with accepted movement, preserved a server-set thirst value through a game-clock tick, and released the actor on disconnect. The account-backed run used a disposable PostgreSQL database with the manager's runtime schema. The agent's focused hook and protocol suite also passed.
+
+## 2. Authoritative observations and live retreat
+
+**Scope.** Add a bounded, versioned observation contract across both repos. Feed the A-Life runtime server-confirmed position, live/dead state, available health, wound and endurance values, and visible contacts with stable IDs. Include visible zombies regardless of simulation owner. Carry lease generation and observation age into Lua, with distinct states for expired data and a fresh empty view. Keep observation delivery and cancellation responsive during movement acknowledgements.
+
+**Done when.** A nearby live zombie interrupts a real patrol, Lua chooses a retreat at the currently supported walking pace, and the server accepts the route. Contact disappearance settles the threat state. Out-of-view contacts and old generations are excluded, available vitals reflect server changes, and the scenario runs without recurring protected Lua errors.
+
+**Verification.** `CompanionServerIT#bundledALifeRetreatsFromADelegatedZombie` passed against the packaged agent and original B42.23.0 server in fixture `non-steam-15321249619665570973`. The server delegated the spawned zombie, A-Life interrupted an active patrol, and the server confirmed the stop followed by walking steps away. Removing the zombie cleared the contact and patrol resumed without recurring Kahlua errors. The wire and Lua tests cover stale generations, out-of-range or wrong-floor contact data, unavailable observations and supplied vitals. Ordinary-client-owned contacts and changing wounds still lack dedicated live scenarios.
+
+## 3. Typed actions and door traversal
+
+**Scope.** Extend the Java callbacks and upstream action ledger with lease-scoped operation IDs and accepted, running, completed, failed and cancelled results. Define retry, cancellation, timeout and reconnect behavior. Use an A-Life-selected route through a door as the first world-action integration, reusing `GameplaySession` and `ACTOR_DOOR` where their contracts fit.
+
+**Done when.** A companion opens a real door and resumes the route beyond it. A regular multiplayer observer sees the interaction. Invalid, retried, interrupted and disconnected requests settle cleanly and the same operation can commit its effect at most once.
+
+**Verification.** `CompanionServerIT#bundledALifeOpensRouteDoorAndResumesAfterConfirmation` passed against the packaged agent and original B42.23.0 server in fixture `non-steam-7414306859114534902`. The first patrol leg opened a fixture door and an existing map door, then finished on its original route. The regular RakNet observer received the native door updates. The agent replay test covers duplicate success and failure results and rejection of stale or conflicting IDs. Interruptions during a dispatched door request have no separate live scenario.
+
+## 4. Gaits, facing and tactical retreat
+
+**Scope.** Add supported walking, running, sprinting and sneaking through native locomotion, with server speed validation, stopping and observer presentation. Add facing and the stance inputs required by supported tactics. Extend threat observations with crowd counts and usable geometry as needed by retreat and cover policy. Connect stairs and windows through verified traversal adapters.
+
+**Done when.** A visible threat drives A-Life to choose a supported faster retreat when appropriate. Movement limits and cancellation work at each supported gait, observer presentation matches accepted state, and stairs and windows each pass their own route scenario.
+
+**Gait verification.** Both isolated B42.23.0 tests passed. In `non-steam-1441544540802558676`, the companion walked at 2.36 tiles per second, sprinted away from a delegated zombie at 6.35 tiles per second, then resumed patrol. In `non-steam-3978347005686961881`, an ordinary RakNet observer received the companion's sneak flag at 1.5 tiles per second. The Lua tests cover selecting a run for a more distant threat and transitioning from a sprint to a run. Server tests cover the native gait flags and the time and distance budgets for all four gaits. Stair and window traversal and cover tactics remain open.
+
+## 5. Orders and behavior profile selection
+
+**Scope.** Connect the existing Lua `order` entry point to trusted control ingress. Support hold, patrol anchor and follow. Select profiles by registered ID and supported capabilities. Establish how the configured profile, anchor and direct orders restore across reconnect. Expose the active order, profile, module and action state for inspection.
+
+**Done when.** Hold stops an active route, a new anchor changes the patrol area, and follow tracks an eligible leader and handles loss of contact. An authorized reconnect restores the intended configuration and orders. Unsupported profiles and unauthorized or stale orders are rejected.
+
+## 6. Native physiology
+
+**Scope.** Trace the exact B42.23.0 vanilla call order, clock scaling and multiplayer guards before selecting detached-body update hooks. Advance the relevant stats, endurance, body damage, nutrition and other required physiology on the server once per applicable update. Expand the observations from milestone 2 with documented units and connect A-Life need policy to those values. Verify persistence capture.
+
+**Done when.** Matched companion and ordinary multiplayer player scenarios demonstrate expected metabolism, endurance recovery and injury progression. The Lua brain sees the authoritative changes, and reconnect restores the persisted state.
+
+## 7. Consumption, treatment and rest
+
+**Scope.** Add inventory observations and typed player actions for food, drink and self-treatment, followed by supported rest and native sleep. Validate item identity, actual need or body-part state, action timing and persistence. Enable A-Life healing, medic and patrol-rest behavior only for contexts with verified operations.
+
+**Done when.** A native hunger or thirst threshold triggers autonomous consumption and the server records both the inventory decrement and the stat effect. A wounded companion treats a real body part, subsequent bandage or bleeding progression follows native rules, and rest can be interrupted. Cancelled or duplicate requests cannot apply the same effect twice.
+
+## 8. Melee combat and disengagement
+
+**Scope.** Expose equipment, target identity, visibility, range, cooldown and reaction data. Connect equip, melee attack and supported shove actions to native server resolution. Adapt the A-Life combat boundary before enabling attacks. Use verified movement and stance actions for approach and withdrawal.
+
+**Done when.** A-Life elects to engage a visible zombie, equips a real weapon and lands a single authoritative hit with matching observer presentation. A miss or invalid attack leaves the target's health unchanged. Loss of range, obstruction or low endurance can trigger disengagement, and zombie ownership changes preserve correct resolution.
+
+## 9. Firearms and tactical positioning
+
+**Scope.** Add validated aiming, firearm attacks, ammunition and reload actions. Feed server results into the Lua ledger, including misses and an empty weapon. Connect gun discipline, cover and tactical movement where the required geometry and action ports are available.
+
+**Done when.** A companion aims, fires, reloads and responds to ammunition loss or obstruction. Each accepted shot resolves once, ammunition and presentation agree with the server, and A-Life can withdraw when the weapon is unusable.
+
+## 10. Scavenging and exploration
+
+**Scope.** Add a bounded, read-only spatial and inventory view for squares, rooms, buildings, containers and items. Expose stable identifiers and revisions. Connect open and transfer actions through validated, atomic server operations, then enable supported search and scavenging planners. Add sound, damage and world clues where the active planners consume them.
+
+**Done when.** A scavenger identifies a real container, reaches it and obtains a needed item. It replans when contents change, vanish or no longer fit. Competing transfers and reconnects preserve inventory consistency.
+
+## 11. Group behavior, social actions and memory
+
+**Scope.** Add multi-companion identity and observation, group membership, faction relations, leader policy and formation/regrouping. Persist semantic memory under the companion identity. Connect dialogue and trade through the appropriate server services with the same lease and validation rules.
+
+**Done when.** Two leased companions follow a leader and regroup after separation while retaining independent action ownership. Reconnect restores semantic memory without replaying actions. Dialogue and trade each pass a live scenario, including atomic exchange for trade.
+
+## 12. Activities, construction and vehicles
+
+**Scope.** Add supported routine activities and fortification, followed by vehicle entry, exit and driving. Use native validated actions with the applicable material, recipe, world-object revision and vehicle-state checks.
+
+**Done when.** Each enabled activity has a dedicated live scenario that demonstrates its server-side effect, observer presentation and interruption behavior. Construction verifies material use and world state. Vehicle scenarios verify occupancy and movement authority.
+
+## Verification across milestones
+
+- Run the relevant Kahlua and Java tests with Java 25 and the original B42.23.0 game archive. Exercise the packaged Lua fork through the isolated `CompanionServerIT` harness when verifying gameplay.
+- For wire changes, update both codecs and golden fixtures and verify the behavior of peers with different capability support.
+- Assert server gameplay state and regular-client presentation where applicable. Record the scenario, result and any remaining unverified cases with each milestone.
+
+Start with milestone 1. Milestones 1–4 establish live perception, retreat and reusable actuation. Milestone 7 completes the first companion that responds to both nearby threats and its own physiological needs.

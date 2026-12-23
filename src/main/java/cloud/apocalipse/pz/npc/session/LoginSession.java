@@ -3,6 +3,7 @@ package cloud.apocalipse.pz.npc.session;
 import static zombie.core.raknet.RakNetPeerInterface.*;
 
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig;
+import cloud.apocalipse.pz.companion.Wire;
 import cloud.apocalipse.pz.npc.content.DefinitionLoader;
 import cloud.apocalipse.pz.npc.content.HeadlessContent;
 import cloud.apocalipse.pz.npc.content.ModCatalog;
@@ -13,7 +14,6 @@ import cloud.apocalipse.pz.npc.world.WorldStream;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -31,7 +31,7 @@ import zombie.network.packets.service.ChecksumPacket;
 
 public final class LoginSession {
     private static final PrintStream EVENTS = System.out;
-    private static PrintStream eventLog;
+    private static CompanionEventLog eventLog;
     private static final Set<String> DENIALS = Set.of("InvalidUsernamePassword", "UnknownUsername", "AlreadyConnected",
             "ServerFull", "AccessDenied", "Banned", "BannedReason", "ClientVersionMismatch", "WrongAuthenticationMethod",
             "InvalidUsername", "Ping", "UserPasswordRequired");
@@ -330,8 +330,9 @@ public final class LoginSession {
             prediction.parse(payload, null);
             event("PLAYER_UPDATE_OBSERVED", id + " " + prediction.x + " " + prediction.y + " " + prediction.z);
             if (prediction.type == 1 && prediction.distance > 0) {
+                var gait = Wire.Gait.fromMovement(prediction.speed, payload.getShort());
                 event("PLAYER_PREDICTION_OBSERVED", Short.toString(id), "units=" + prediction.distance,
-                        "speed=" + prediction.speed);
+                        "speed=" + prediction.speed, "gait=" + gait);
             }
         }
         if (character != null && (stage == Stage.ADMITTING_CHARACTER || stage == Stage.HOLDING && coexistence == null)) {
@@ -365,21 +366,23 @@ public final class LoginSession {
     public static synchronized void openEventLog(Path cache) throws IOException {
         Path directory = Files.createDirectories(cache.resolve("run-logs"));
         Path log = Files.createTempFile(directory, "npc-", ".log");
-        eventLog = new PrintStream(Files.newOutputStream(log), true, StandardCharsets.UTF_8);
+        eventLog = new CompanionEventLog(log);
         event("EVENT_LOG", log.toAbsolutePath().toString());
     }
 
-    public static synchronized void closeEventLog() {
-        if (eventLog != null) {
-            eventLog.close();
+    public static void closeEventLog() {
+        CompanionEventLog log;
+        synchronized (LoginSession.class) {
+            log = eventLog;
             eventLog = null;
         }
+        if (log != null) log.close();
     }
 
     public static synchronized void event(String event, String... details) {
         String line = "NPC_EVENT " + event + (details.length == 0 ? "" : " " + String.join(" ", details));
         EVENTS.println(line);
-        if (eventLog != null) eventLog.println(Instant.now() + " " + line);
+        if (eventLog != null) eventLog.append(Instant.now() + " " + line);
     }
 
     private static int fail(String event, String reason) {

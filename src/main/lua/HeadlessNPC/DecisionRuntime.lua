@@ -1,0 +1,174 @@
+-- The actual upstream scheduler runs on a single admitted actor. Physical operations
+-- cross the companion actuator boundary; this facade represents observed player state.
+local Decisions = require "ProjectALife/Decisions/ALifeDecisionLoop"
+local Registry = ProjectALife.ActorRegistry
+local Watchdog = ProjectALife.Watchdog
+local Ledger = ProjectALife.ActionLedger
+
+return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
+    local observation = {x = x, y = y, z = z, health = 1, endurance = 1, now = 0,
+        worldHours = worldHours or 0, month = month, nights = nights or 0, hour = hour or 0, alive = true}
+    local threat, contacts = nil, {}
+    local currentObservation, observationAgeMs
+    local data, variables = {ProjectALifeUID = uid, ProjectALifeMaximumHealth = 1}, {}
+    local shell = {
+        getX = function() return observation.x end,
+        getY = function() return observation.y end,
+        getZ = function() return observation.z end,
+        getHealth = function() return observation.health end,
+        isDead = function() return not observation.alive end,
+        isOnFloor = function() return currentObservation ~= nil and currentObservation.onFloor == true end,
+        isKnockedDown = function() return false end,
+        isProne = function() return false end,
+        isCrawling = function() return false end,
+        getActionStateName = function() return currentObservation and currentObservation.gait or "idle" end,
+        isSneaking = function() return currentObservation ~= nil and currentObservation.gait == "sneak" end,
+        hasModData = function() return true end,
+        getModData = function() return data end,
+        getVariableString = function(_, key) return tostring(variables[key] or "") end,
+        getVariableBoolean = function(_, key) return variables[key] == true end,
+        setVariable = function(_, key, value) variables[key] = value end,
+        getCurrentSquare = function() return nil end,
+        getSquare = function() return nil end,
+        getBuilding = function() return nil end,
+    }
+    local function now() return observation.now end
+    -- Native geometry is owned by Java; upstream optional cell queries see an unavailable cell.
+    getCell = function() return nil end
+    getTimestampMs = now
+    local clock = {getWorldAgeHours = function() return observation.worldHours end,
+        getMonth = function() return observation.month end,
+        getNightsSurvived = function() return observation.nights end,
+        getTimeOfDay = function() return observation.hour end}
+    getGameTime = function() return clock end
+    local sequence = 0
+    local function begin(actor, _, target, options)
+        if type(target) ~= "table" then return nil, "no_target" end
+        options = options or {}
+        local pace = options.pace or "walk"
+        if pace == "walk" and data.ProjectALifeSneakWant == true then pace = "sneak" end
+        local accepted = callbacks.start(target.x, target.y, target.z, pace)
+        if not accepted then return nil, "headless_route_rejected" end
+        sequence = sequence + 1
+        local id = "headless_move:" .. sequence
+        local action, reason = Ledger.begin({
+            operationId = id, uid = actor.uid, generation = actor.generation,
+            fingerprint = id, kind = "movement", startedAtMs = now(),
+            deadlineAtMs = now() + (options.timeoutMs or 20000), maximumRecoveries = 0,
+            isComplete = function()
+                local status = callbacks.status()
+                if status == "failed" then Ledger.fail(id, "headless_route_failed") end
+                return status == "complete"
+            end,
+            cancel = callbacks.cancel,
+            recover = function() return false end,
+        })
+        if action == nil then callbacks.cancel()
+        else
+            action.target = target
+            if callbacks.setPace ~= nil then
+                action.setPace = function(self, nextPace)
+                    return self.status == "running" and callbacks.setPace(nextPace)
+                end
+            end
+        end
+        return action, reason
+    end
+    Registry.configure({nowMs = now})
+    local record = assert(Registry.create({uid = uid, operationId = "headless:" .. uid,
+        fingerprint = uid, profileId = "headless", factionId = "headless", worldPosition = {x=x,y=y,z=z},
+        memory = {behaviorProfile = "patrol", home = {x=x,y=y,z=z}, patrolRadius = 8}}))
+    record = assert(Registry.beginSpawn(uid, record.revision))
+    record = assert(Registry.activate(uid, record.revision, record.generation))
+    data.ProjectALifeGeneration = record.generation
+    assert(Watchdog.configure({nowMs = now, getActor = Registry.read,
+        shellAlive = function() return observation.alive end,
+        shellIdentity = function() return uid, record.generation end,
+        recoverShell = function() return false end, detachShell = callbacks.cancel}))
+    assert(Watchdog.bind(uid, record.generation, shell))
+    Decisions.configure({nowMs = now, canAttack = false,
+        retreatPace = function(subject, contact, canSprint)
+            if not canSprint then return "walk" end
+            local dx, dy = contact:getX() - subject:getX(), contact:getY() - subject:getY()
+            return dx * dx + dy * dy <= 16 and "sprint" or "run"
+        end,
+        immediateThreat = function(_, candidate, kind)
+            return kind == "zombie" and candidate ~= nil and candidate.visible == true
+        end,
+        movement = {nowMs = now, begin = begin, cancelPath = callbacks.cancel},
+        perception = {findThreat = function()
+            if currentObservation == nil or threat == nil or not threat.visible then return nil end
+            local dx, dy = threat.x - observation.x, threat.y - observation.y
+            return threat, math.sqrt(dx * dx + dy * dy), "zombie"
+        end, players = function() return {} end},
+        survival = {retreat = true, retreatTarget = function(subject, contact, distance)
+            local goal = ProjectALife.Survival.directRetreatTarget(subject, contact, distance)
+            if goal == nil or callbacks.retreatTarget == nil then return goal end
+            return callbacks.retreatTarget(goal.x, goal.y, contact:getX(), contact:getY())
+        end},
+        endurance = {read = function() return observation.endurance end},
+        players = function() return {} end,
+    })
+    -- These modules request capabilities whose authoritative ports are not connected yet.
+    for _, id in ipairs({"healing", "medic", "scavenge", "activity", "search", "fortify", "gunner"}) do
+        ProjectALife.ModuleRegistry.setEnabled(id, false)
+    end
+    local function applyContacts(sample)
+        for _, contact in pairs(contacts) do contact.visible = false end
+        local nextContacts = {}
+        threat = nil
+        for _, seen in ipairs(sample.contacts) do
+            if seen.zombie then
+                local contact = contacts[seen.identity]
+                if contact == nil then
+                    contact = {id = seen.id, data = {}}
+                    function contact:getX() return self.x end
+                    function contact:getY() return self.y end
+                    function contact:getZ() return self.z end
+                    function contact:isDead() return not self.visible end
+                    function contact:getModData() return self.data end
+                    function contact:getOnlineID() return self.id end
+                    function contact:isZombie() return true end
+                end
+                contact.x, contact.y, contact.z, contact.visible = seen.x, seen.y, seen.z, true
+                nextContacts[seen.identity] = contact
+                if threat == nil then threat = contact end
+            end
+        end
+        contacts = nextContacts
+    end
+    return {
+        tick = function(ms, sample, ageMs, worldHours, month, nights, hour)
+            observation.now = ms
+            observation.worldHours = worldHours or observation.worldHours
+            observation.month = month or observation.month
+            observation.nights = nights or observation.nights
+            observation.hour = hour or observation.hour
+            Ledger.tick(1)
+            local previous = currentObservation
+            currentObservation, observationAgeMs = sample, ageMs
+            data.ProjectALifeSneakActive = sample ~= nil and sample.gait == "sneak" or nil
+            if sample == nil then return nil end
+            observation.x, observation.y, observation.z = sample.x, sample.y, sample.z
+            observation.health, observation.endurance, observation.alive = sample.health, sample.endurance, sample.alive
+            if not sample.alive or sample.asleep or sample.onFloor or sample.z ~= z then
+                Ledger.cancelActor(uid, record.generation, "headless_body_unavailable")
+                return nil
+            end
+            if sample ~= previous then applyContacts(sample) end
+            if not sample.complete and threat == nil then return nil end
+            Decisions.tick(1)
+            if ProjectALife.ModuleRegistry.lastError ~= nil then error(ProjectALife.ModuleRegistry.lastError) end
+            return Decisions.states[uid]
+        end,
+        observed = function() return currentObservation, observationAgeMs end,
+        close = function()
+            Ledger.cancelActor(uid, record.generation, "headless_close")
+            Decisions.forget(uid, record.generation, "headless_close")
+            Watchdog.unbind(uid, record.generation, "headless_close")
+        end,
+        order = function(kind, anchor, untilMs)
+            return Decisions.setOrder(uid, record.generation, {kind=kind, anchor=anchor, untilMs=untilMs, quiet=true})
+        end,
+    }
+end

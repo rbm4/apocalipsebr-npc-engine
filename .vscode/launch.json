@@ -5,14 +5,14 @@
             "type": "java",
             "name": "NPC Engine: Interactive Shell (John)",
             "request": "launch",
-            "javaExec": "C:/Program Files/Java/jdk-25/bin/java.exe",
+            "javaExec": "C:/Users/x316739/Downloads/jdk-27.0.1.0.3/bin/java.exe",
             "mainClass": "cloud.apocalipse.pz.npc.Main",
             "args": "shell",
             "console": "integratedTerminal",
             "cwd": "Z:/SteamLibrary/steamapps/common/ProjectZomboid",
             "classPaths": [
                 "${workspaceFolder}/target/apocalipsebr-npc-engine-0.1.0-SNAPSHOT.jar",
-                "Z:/SteamLibrary/steamapps/common/ProjectZomboid/projectzomboid.jar"
+                "${workspaceFolder}/../fep-npc-engine-jar/projectzomboid.jar"
             ],
             "preLaunchTask": "Prepare local companion engine",
             "vmArgs": "--enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED -Djava.awt.headless=true -Dzomboid.steam=0 -Djava.library.path=\"Z:/SteamLibrary/steamapps/common/ProjectZomboid;Z:/SteamLibrary/steamapps/common/ProjectZomboid/win64\" -Djavax.net.ssl.trustStore=\"${env:LOCALAPPDATA}/ApocBR/NpcCompanion/trust.p12\" -Djavax.net.ssl.trustStorePassword=local-npc-trust",
@@ -29,14 +29,14 @@
             "type": "java",
             "name": "NPC Engine: Autonomous Companion (John)",
             "request": "launch",
-            "javaExec": "C:/Program Files/Java/jdk-25/bin/java.exe",
+            "javaExec": "C:/Users/x316739/Downloads/jdk-27.0.1.0.3/bin/java.exe",
             "mainClass": "cloud.apocalipse.pz.npc.Main",
             "args": "engine",
             "console": "integratedTerminal",
             "cwd": "Z:/SteamLibrary/steamapps/common/ProjectZomboid",
             "classPaths": [
                 "${workspaceFolder}/target/apocalipsebr-npc-engine-0.1.0-SNAPSHOT.jar",
-                "Z:/SteamLibrary/steamapps/common/ProjectZomboid/projectzomboid.jar"
+                "${workspaceFolder}/../fep-npc-engine-jar/projectzomboid.jar"
             ],
             "preLaunchTask": "Prepare local companion engine",
             "vmArgs": "--enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED -Djava.awt.headless=true -Dzomboid.steam=0 -Djava.library.path=\"Z:/SteamLibrary/steamapps/common/ProjectZomboid;Z:/SteamLibrary/steamapps/common/ProjectZomboid/win64\" -Djavax.net.ssl.trustStore=\"${env:LOCALAPPDATA}/ApocBR/NpcCompanion/trust.p12\" -Djavax.net.ssl.trustStorePassword=local-npc-trust",
@@ -54,14 +54,14 @@
             "type": "java",
             "name": "NPC Engine: Autonomous Gameplay (John, local non-Steam)",
             "request": "launch",
-            "javaExec": "C:/Program Files/Java/jdk-25/bin/java.exe",
+            "javaExec": "C:/Users/x316739/Downloads/jdk-27.0.1.0.3/bin/java.exe",
             "mainClass": "cloud.apocalipse.pz.npc.Main",
             "args": "engine",
             "console": "integratedTerminal",
             "cwd": "Z:/SteamLibrary/steamapps/common/ProjectZomboid",
             "classPaths": [
                 "${workspaceFolder}/target/apocalipsebr-npc-engine-0.1.0-SNAPSHOT.jar",
-                "Z:/SteamLibrary/steamapps/common/ProjectZomboid/projectzomboid.jar"
+                "${workspaceFolder}/../fep-npc-engine-jar/projectzomboid.jar"
             ],
             "preLaunchTask": "Build local NPC engine",
             "vmArgs": "--enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED -Djava.awt.headless=true -Dzomboid.steam=0 -Djava.library.path=\"Z:/SteamLibrary/steamapps/common/ProjectZomboid;Z:/SteamLibrary/steamapps/common/ProjectZomboid/win64\"",

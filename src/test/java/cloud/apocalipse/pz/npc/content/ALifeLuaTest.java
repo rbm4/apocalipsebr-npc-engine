@@ -130,6 +130,428 @@ class ALifeLuaTest {
                 """, "headless-melee-selection-test"));
     }
 
+    @Test void exposesReadOnlyPrimaryAndMagazineInventoryOnlyForConfirmedSamples() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local primaryCalls, magazineCalls = 0, 0
+                local callbacks = {
+                    start = function() return false end,
+                    status = function() return "idle" end,
+                    cancel = function() return true end,
+                    nativePrimaryHandWeapon = function()
+                        primaryCalls = primaryCalls + 1
+                        return {id=11, fullType="Base.Gun", currentAmmo=5, maxAmmo=30,
+                            magazineType="Base.Magazine", containsClip=false,
+                            roundChambered=true, hasChamber=true}
+                    end,
+                    nativeReloadMagazine = function()
+                        magazineCalls = magazineCalls + 1
+                        return {id=12, fullType="Base.Magazine", currentAmmo=7, maxAmmo=10}
+                    end,
+                }
+                local brain = create("equipment-bot", 100, 100, 0, callbacks)
+                local shell = ProjectALife.Watchdog.bindings["equipment-bot"].shell
+                assert(shell:getPrimaryHandItem() == nil and shell:getInventory() == nil)
+                assert(primaryCalls == 0 and magazineCalls == 0)
+
+                local sample = observed(100,100,0,0.8)
+                sample.complete = false
+                sample.firearmEquipmentConfirmed = true
+                assert(brain.tick(1000, sample, 5) == nil)
+                local weapon = shell:getPrimaryHandItem()
+                assert(weapon ~= nil and weapon:IsWeapon() == true)
+                assert(weapon:getID() == 11 and weapon:getFullType() == "Base.Gun")
+                assert(weapon:getCurrentAmmoCount() == 5 and weapon:getMaxAmmo() == 30)
+                assert(weapon:getMagazineType() == "Base.Magazine" and weapon:isContainsClip() == false)
+                assert(weapon:isRoundChambered() == true and weapon:haveChamber() == true)
+
+                local inventory = shell:getInventory()
+                local items = inventory:getItems()
+                assert(items:size() == 2)
+                assert(items:get(0):getID() == 11 and items:get(0):IsWeapon() == true)
+                local magazine = items:get(1)
+                assert(magazine:IsWeapon() == false and magazine:getID() == 12)
+                assert(magazine:getFullType() == "Base.Magazine")
+                assert(magazine:getCurrentAmmoCount() == 7 and magazine:getMaxAmmo() == 10)
+                assert(magazine.getMagazineType == nil and magazine.isRoundChambered == nil
+                    and magazine.haveChamber == nil)
+                assert(items:get(-1) == nil and items:get(2) == nil)
+                assert(inventory.AddItem == nil and items.add == nil and items.remove == nil)
+
+                callbacks.nativeReloadMagazine = function() magazineCalls = magazineCalls + 1; return nil end
+                local noMagazineItems = shell:getInventory():getItems()
+                assert(noMagazineItems:size() == 1 and noMagazineItems:get(0):getID() == 11)
+                assert(noMagazineItems:get(1) == nil)
+
+                local unconfirmed = observed(100,100,0,0.8)
+                unconfirmed.complete = false
+                unconfirmed.firearmEquipmentConfirmed = false
+                assert(brain.tick(1100, unconfirmed, 5) == nil)
+                assert(shell:getPrimaryHandItem() == nil and shell:getInventory() == nil)
+                assert(primaryCalls == 3 and magazineCalls == 2)
+                brain.tick(1200, nil, nil)
+                assert(shell:getPrimaryHandItem() == nil and shell:getInventory() == nil)
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "headless-firearm-inventory-read-test"));
+    }
+
+    @Test void firearmOperationsUseLedgerAndRequireFreshSamplesAfterAmbiguousCompletion() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local routeStatus, queueAccepted = "idle", true
+                local submissions, cancellations, careCalls, meleeCalls, starts = 0, 0, 0, 0, 0
+                local lastSubmission, lastCancellation
+                local callbacks = {
+                    start = function() starts = starts + 1; return true end,
+                    status = function() return routeStatus end,
+                    cancel = function() return true end,
+                    selfCare = function() careCalls = careCalls + 1; return false end,
+                    melee = function() meleeCalls = meleeCalls + 1; return false end,
+                    nativePrimaryHandWeapon = function()
+                        return {id=42, fullType="Base.Gun", currentAmmo=5, maxAmmo=30,
+                            magazineType="Base.Magazine", containsClip=false,
+                            roundChambered=true, hasChamber=true}
+                    end,
+                    submitFirearm = function(id, lease, kind, weaponId, targetId)
+                        submissions = submissions + 1
+                        lastSubmission = {id=id, lease=lease, kind=kind, weaponId=weaponId, targetId=targetId}
+                        return queueAccepted
+                    end,
+                    cancelFirearm = function(id, lease)
+                        cancellations = cancellations + 1
+                        lastCancellation = {id=id, lease=lease}
+                    end,
+                }
+                local brain = create("firearm-bot", 100, 100, 0, callbacks)
+                local function sampleFor(lease)
+                    local sample = observed(100,100,0,0.8)
+                    sample.generation = lease
+                    sample.asleep, sample.onFloor = false, false
+                    sample.complete, sample.firearmEquipmentConfirmed = false, true
+                    return sample
+                end
+                local sample = sampleFor("lease-a")
+                assert(brain.tick(1000, sample, 5) == nil)
+                assert(careCalls == 1)
+
+                local invalidKind, invalidKindReason = brain.beginFirearm("burst", 42)
+                assert(invalidKind == nil and invalidKindReason == "kind_invalid")
+                local invalidWeapon, invalidWeaponReason = brain.beginFirearm("fire", 42.5)
+                assert(invalidWeapon == nil and invalidWeaponReason == "weapon_id_invalid")
+                local mismatchedWeapon, mismatchReason = brain.beginFirearm("fire", 43)
+                assert(mismatchedWeapon == nil and mismatchReason == "primary_weapon_mismatch")
+                sample.generation = ""
+                local missingLease, leaseReason = brain.beginFirearm("fire", 42)
+                assert(missingLease == nil and leaseReason == "lease_unavailable")
+                sample.generation = "lease-a"
+
+                local firstId, queued = brain.beginFirearm("fire", 42, "target-1")
+                assert(firstId == "headless_firearm:1" and queued == "queued")
+                assert(lastSubmission.lease == "lease-a" and lastSubmission.weaponId == 42)
+                assert(ProjectALife.ActionLedger.get(firstId).status == "running")
+                local pendingId, pendingReason = brain.beginFirearm("aim", 42)
+                assert(pendingId == nil and pendingReason == "firearm_pending")
+
+                sample.complete, sample.meleeEquipped = true, true
+                sample.contacts = {{zombie=true, kind="SERVER_ZOMBIE", identity="z:9", id=9,
+                    x=100.1, y=100, z=0}}
+                assert(brain.tick(1100, sample, 5) == nil)
+                assert(careCalls == 1 and meleeCalls == 0 and starts == 0)
+                assert(brain.resolveFirearm(firstId, "wrong-lease", "rejected", "late") == false)
+                assert(brain.resolveFirearm(firstId, "lease-a", "rejected", "server_rejected") == true)
+                assert(ProjectALife.ActionLedger.get(firstId).status == "failed")
+                assert(brain.resolveFirearm(firstId, "lease-a", "rejected", "duplicate") == false)
+                local afterFirst = sampleFor("lease-a")
+                assert(brain.tick(1150, afterFirst, 5) == nil)
+                sample = afterFirst
+
+                routeStatus = "running"
+                local routeId, routeReason = brain.beginFirearm("aim", 42)
+                assert(routeId == nil and routeReason == "movement_running")
+                routeStatus = "idle"
+
+                local actor = ProjectALife.ActorRegistry.read("firearm-bot")
+                local lockId = "firearm-ledger-lock"
+                local clock = getTimestampMs()
+                assert(ProjectALife.ActionLedger.begin({
+                    operationId=lockId, uid="firearm-bot", generation=actor.generation,
+                    fingerprint=lockId, kind="movement", startedAtMs=clock, deadlineAtMs=clock+1000,
+                    isComplete=function() return false end,
+                    cancel=function() return true end,
+                    recover=function() return false end,
+                }) ~= nil)
+                local lockedId, lockedReason = brain.beginFirearm("aim", 42)
+                assert(lockedId == nil and lockedReason == "action_active")
+                assert(ProjectALife.ActionLedger.fail(lockId, "test_unlock") == true)
+
+                queueAccepted = false
+                local rejectedId, rejectedReason = brain.beginFirearm("reload", 42)
+                assert(rejectedId == nil and rejectedReason == "local_queue_rejected")
+                assert(ProjectALife.ActionLedger.get(lastSubmission.id).result == "local_queue_rejected")
+                queueAccepted = true
+
+                local missId, missStatus = brain.beginFirearm("aim", 42, "target-2")
+                assert(missId ~= nil and missStatus == "queued")
+                assert(brain.resolveFirearm(missId, "lease-b", "resolved", "miss") == false)
+                assert(brain.resolveFirearm(missId, "lease-a", "resolved", "miss") == true)
+                assert(ProjectALife.ActionLedger.get(missId).status == "complete")
+                assert(ProjectALife.ActionLedger.get(missId).result == "miss")
+                assert(brain.resolveFirearm(missId, "lease-a", "resolved", "miss") == false)
+
+                local afterMiss = sampleFor("lease-a")
+                assert(brain.tick(1200, afterMiss, 5) == nil)
+                sample = afterMiss
+                ProjectALife.ActionLedger.reset()
+                local timeoutId, timeoutStatus = brain.beginFirearm("fire", 42)
+                assert(timeoutId ~= nil and timeoutStatus == "queued")
+                local timeoutSample = sampleFor("lease-a")
+                for _ = 1, 12 do
+                    brain.tick(4300, timeoutSample, 5)
+                    if cancellations > 0 then break end
+                end
+                assert(cancellations == 1 and lastCancellation.id == timeoutId)
+                assert(lastCancellation.lease == "lease-a")
+                assert(ProjectALife.ActionLedger.get(timeoutId).status == "expired")
+                local retryId, retryReason = brain.beginFirearm("fire", 42)
+                assert(retryId == nil and retryReason == "refresh_required")
+                local noSampleId, noSampleReason
+                assert(brain.tick(4400, nil, nil) == nil)
+                noSampleId, noSampleReason = brain.beginFirearm("fire", 42)
+                assert(noSampleId == nil and noSampleReason == "body_unavailable")
+
+                local replacement = sampleFor("lease-a")
+                assert(brain.tick(4500, replacement, 5) == nil)
+                local replacementId, replacementStatus = brain.beginFirearm("fire", 42)
+                assert(replacementId ~= nil and replacementStatus == "queued" and replacementId ~= timeoutId)
+                assert(brain.resolveFirearm(replacementId, "lease-a", "resolved", "") == true)
+                assert(ProjectALife.ActionLedger.get(replacementId).status == "complete")
+                assert(ProjectALife.ActionLedger.get(replacementId).result == "")
+
+                local afterReplacement = sampleFor("lease-a")
+                assert(brain.tick(4550, afterReplacement, 5) == nil)
+                local leaseId, leaseStatus = brain.beginFirearm("reload", 42)
+                assert(leaseId ~= nil and leaseStatus == "queued")
+                local nextLease = sampleFor("lease-b")
+                assert(brain.tick(4600, nextLease, 5) == nil)
+                assert(cancellations == 2 and lastCancellation.id == leaseId)
+                assert(ProjectALife.ActionLedger.get(leaseId).status == "cancelled")
+                assert(brain.resolveFirearm(leaseId, "lease-a", "resolved", "late") == false)
+                local nextLeaseFresh = sampleFor("lease-b")
+                assert(brain.tick(4620, nextLeaseFresh, 5) == nil)
+                local nextLeaseId, nextLeaseStatus = brain.beginFirearm("aim", 42)
+                assert(nextLeaseId ~= nil and nextLeaseStatus == "queued")
+                assert(brain.resolveFirearm(nextLeaseId, "lease-b", "resolved", "hit") == true)
+
+                local beforeBodyLoss = sampleFor("lease-b")
+                assert(brain.tick(4650, beforeBodyLoss, 5) == nil)
+                local bodyLossId = brain.beginFirearm("fire", 42)
+                assert(bodyLossId ~= nil)
+                local fallen = sampleFor("lease-b")
+                fallen.onFloor = true
+                assert(brain.tick(4700, fallen, 5) == nil)
+                assert(cancellations == 3 and lastCancellation.id == bodyLossId)
+                assert(ProjectALife.ActionLedger.get(bodyLossId).status == "cancelled")
+                assert(brain.resolveFirearm(bodyLossId, "lease-b", "resolved", "late") == false)
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "headless-firearm-ledger-test"));
+    }
+
+    @Test void confirmedFirearmPolicyAimsThenFiresAfterFreshSamples() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local weapon = {id=42, fullType="Base.Pistol", currentAmmo=8, maxAmmo=9,
+                    magazineType="Base.Magazine", containsClip=true, roundChambered=true, hasChamber=true}
+                local submissions, starts, routeStatus = {}, 0, "idle"
+                local callbacks = {
+                    start = function() starts=starts+1; routeStatus="running"; return true end,
+                    status = function() return routeStatus end,
+                    cancel = function() routeStatus="idle"; return true end,
+                    submitFirearm = function(id, lease, kind, weaponId, targetId)
+                        submissions[#submissions+1] = {id=id,lease=lease,kind=kind,weaponId=weaponId,targetId=targetId}
+                        return true
+                    end,
+                    nativePrimaryHandWeapon = function() return weapon end,
+                }
+                local function sampleAt(actorX)
+                    local sample = observed(actorX,100,0,0.8,{
+                        {id=9,identity="z:9:1",zombie=true,kind="SERVER_ZOMBIE",
+                            x=actorX+5,y=100,z=0}
+                    })
+                    sample.generation = "lease-policy"
+                    sample.alive, sample.asleep, sample.onFloor = true, false, false
+                    sample.complete, sample.firearmEquipmentConfirmed = true, true
+                    sample.direction = 0
+                    return sample
+                end
+                local brain = create("firearm-policy",100,100,0,callbacks)
+                local first = sampleAt(100)
+                brain.tick(1000,first,5)
+                assert(#submissions == 1 and submissions[1].kind == "aim")
+                assert(submissions[1].targetId == "z:9:1")
+                assert(brain.resolveFirearm(submissions[1].id,"lease-policy","resolved","server_resolved") == true)
+                brain.tick(1100,first,5)
+                assert(#submissions == 1 and starts == 0)
+
+                local second = sampleAt(100)
+                brain.tick(1200,second,5)
+                assert(#submissions == 2 and submissions[2].kind == "fire")
+                assert(submissions[2].targetId == "z:9:1")
+                assert(brain.resolveFirearm(submissions[2].id,"lease-policy","resolved","hit") == true)
+                brain.tick(1300,second,5)
+                assert(#submissions == 2 and starts == 0)
+
+                local cooling = sampleAt(100)
+                brain.tick(1400,cooling,5)
+                assert(#submissions == 2 and starts == 0)
+                local ready = sampleAt(100)
+                brain.tick(2000,ready,5)
+                assert(#submissions == 3 and submissions[3].kind == "fire")
+                assert(brain.resolveFirearm(submissions[3].id,"lease-policy","resolved","miss") == true)
+                brain.close()
+                assert(#caught == 0, table.concat(caught," | "))
+                return true
+                """, "confirmed-firearm-policy-test"));
+    }
+
+    @Test void firearmPolicyReloadsOnlyFromTheBoundedNativeMagazineView() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local weapon = {id=52, fullType="Base.Pistol", currentAmmo=0, maxAmmo=9,
+                    magazineType="Base.Magazine", containsClip=false, roundChambered=false, hasChamber=true}
+                local magazine = {id=53, fullType="Base.Magazine", currentAmmo=7, maxAmmo=10}
+                local submissions, retreatTargets = {}, 0
+                local callbacks = {
+                    start = function() return false end,
+                    status = function() return "idle" end,
+                    cancel = function() return true end,
+                    retreatTarget = function(x,y) retreatTargets=retreatTargets+1; return {x=x,y=y,z=0} end,
+                    submitFirearm = function(id, lease, kind, weaponId, targetId)
+                        submissions[#submissions+1] = {id=id,lease=lease,kind=kind,weaponId=weaponId,targetId=targetId}
+                        return true
+                    end,
+                    nativePrimaryHandWeapon = function() return weapon end,
+                    nativeReloadMagazine = function() return magazine end,
+                }
+                local function sampleAt()
+                    local sample = observed(100,100,0,0.8,{
+                        {id=9,identity="z:9:1",zombie=true,kind="SERVER_ZOMBIE",x=105,y=100,z=0}
+                    })
+                    sample.generation = "lease-reload"
+                    sample.alive, sample.asleep, sample.onFloor = true, false, false
+                    sample.complete, sample.firearmEquipmentConfirmed = true, true
+                    sample.direction = 0
+                    return sample
+                end
+                local brain = create("firearm-reload-policy",100,100,0,callbacks)
+                local first = sampleAt()
+                brain.tick(1000,first,5)
+                assert(#submissions == 1 and submissions[1].kind == "reload")
+                assert(submissions[1].targetId == nil and submissions[1].weaponId == 52)
+                assert(brain.resolveFirearm(submissions[1].id,"lease-reload","resolved","server_resolved") == true)
+
+                weapon.containsClip = true
+                magazine = nil
+                local second = sampleAt()
+                brain.tick(1100,second,5)
+                assert(#submissions == 1 and retreatTargets == 1)
+                brain.close()
+                assert(#caught == 0, table.concat(caught," | "))
+                return true
+                """, "bounded-magazine-reload-policy-test"));
+    }
+
+    @Test void rejectedFirearmPolicyRetreatsAndWaitsForGeometryChange() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local weapon = {id=62, fullType="Base.Pistol", currentAmmo=8, maxAmmo=9,
+                    magazineType="Base.Magazine", containsClip=true, roundChambered=true, hasChamber=true}
+                local submissions, starts, retreatTargets = {}, 0, 0
+                local callbacks = {
+                    start = function() starts=starts+1; return false end,
+                    status = function() return "idle" end,
+                    cancel = function() return true end,
+                    retreatTarget = function(x,y) retreatTargets=retreatTargets+1; return {x=x,y=y,z=0} end,
+                    submitFirearm = function(id, lease, kind, weaponId, targetId)
+                        submissions[#submissions+1] = {id=id,lease=lease,kind=kind,weaponId=weaponId,targetId=targetId}
+                        return true
+                    end,
+                    nativePrimaryHandWeapon = function() return weapon end,
+                }
+                local function sampleAt(actorX)
+                    local sample = observed(actorX,100,0,0.8,{
+                        {id=9,identity="z:9:1",zombie=true,kind="SERVER_ZOMBIE",
+                            x=actorX+5,y=100,z=0}
+                    })
+                    sample.generation = "lease-reject"
+                    sample.alive, sample.asleep, sample.onFloor = true, false, false
+                    sample.complete, sample.firearmEquipmentConfirmed = true, true
+                    sample.direction = 0
+                    return sample
+                end
+                local brain = create("firearm-reject-policy",100,100,0,callbacks)
+                local first = sampleAt(100)
+                brain.tick(1000,first,5)
+                assert(#submissions == 1 and submissions[1].kind == "aim")
+                assert(brain.resolveFirearm(submissions[1].id,"lease-reject","rejected","server_rejected") == true)
+
+                local sameGeometry = sampleAt(100)
+                brain.tick(1100,sameGeometry,5)
+                assert(#submissions == 1 and retreatTargets == 1 and starts == 1)
+                local changedGeometry = sampleAt(101)
+                brain.tick(1200,changedGeometry,5)
+                assert(#submissions == 2 and submissions[2].kind == "aim")
+                brain.close()
+                assert(#caught == 0, table.concat(caught," | "))
+                return true
+                """, "rejected-firearm-retreat-policy-test"));
+    }
+
+    @Test void localFirearmQueueRejectionDoesNotSuppressExistingDecisions() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local weapon = {id=72, fullType="Base.Pistol", currentAmmo=8, maxAmmo=9,
+                    magazineType="Base.Magazine", containsClip=true, roundChambered=true, hasChamber=true}
+                local starts, retreatTargets = 0, 0
+                local callbacks = {
+                    start = function() starts=starts+1; return false end,
+                    status = function() return "idle" end,
+                    cancel = function() return true end,
+                    retreatTarget = function(x,y) retreatTargets=retreatTargets+1; return {x=x,y=y,z=0} end,
+                    submitFirearm = function() return false end,
+                    nativePrimaryHandWeapon = function() return weapon end,
+                }
+                local sample = observed(100,100,0,0.8,{
+                    {id=9,identity="z:9:1",zombie=true,kind="SERVER_ZOMBIE",x=105,y=100,z=0}
+                })
+                sample.generation = "lease-local-reject"
+                sample.alive, sample.asleep, sample.onFloor = true, false, false
+                sample.complete, sample.firearmEquipmentConfirmed = true, true
+                sample.direction = 0
+                local brain = create("firearm-local-reject-policy",100,100,0,callbacks)
+                brain.tick(1000,sample,5)
+                assert(starts == 1 and retreatTargets == 1)
+                brain.close()
+                assert(#caught == 0, table.concat(caught," | "))
+                return true
+                """, "local-firearm-queue-rejection-policy-test"));
+    }
+
     @Test void observedThreatInterruptsPatrolAndUsesUpstreamRetreat() throws Exception {
         var lua = runtime();
         captureProtectedErrors(lua);

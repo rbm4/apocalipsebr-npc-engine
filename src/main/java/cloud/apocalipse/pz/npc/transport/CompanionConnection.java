@@ -5,6 +5,7 @@ import cloud.apocalipse.pz.companion.ActionWire;
 import cloud.apocalipse.pz.companion.ModWire;
 import cloud.apocalipse.pz.companion.ObservationWire;
 import cloud.apocalipse.pz.companion.SelfCareWire;
+import cloud.apocalipse.pz.companion.FirearmWire;
 import cloud.apocalipse.pz.companion.ZombieWire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.Companion;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.CompanionBehavior;
@@ -250,6 +251,7 @@ public final class CompanionConnection {
                     || response == ACTOR_ACTION_RESULT && frame.size() > ActionWire.RESULT_BYTES
                     || response == ACTOR_SELF_CARE_RESULT && frame.size() > SelfCareWire.RESULT_BYTES
                     || response == ACTOR_MELEE_RESULT && frame.size() != 1
+                    || response == ACTOR_FIREARM_RESULT && frame.size() != FirearmWire.RESULT_BYTES
                     || response == MOD_RESULT && frame.size() > ModWire.MAX_RESULT_BYTES) {
                 throw new IOException("Invalid companion response to " + command);
             }
@@ -366,6 +368,19 @@ public final class CompanionConnection {
                         SelfCareWire.Result result = exchangeSelfCare(input, output, generation, care);
                         awaitContent(() -> { world.confirmSelfCare(care, result); return null; }, input, output,
                                 generation, ownerDeadline);
+                        bytes.reset();
+                    }
+                }
+                if (world.hasQueuedFirearm()) {
+                    long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
+                    FirearmWire.Request firearm = awaitContent(world::dispatchFirearm, input, output, generation,
+                            ownerDeadline);
+                    if (firearm != null) {
+                        firearm.write(new DataOutputStream(bytes));
+                        var result = FirearmWire.Result.read(contentExchange(input, output, generation,
+                                ACTOR_FIREARM, ACTOR_FIREARM_RESULT, bytes.toByteArray()));
+                        awaitContent(() -> { world.confirmFirearm(firearm, result); return null; },
+                                input, output, generation, ownerDeadline);
                         bytes.reset();
                     }
                 }

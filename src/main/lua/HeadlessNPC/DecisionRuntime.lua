@@ -21,7 +21,11 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         worldHours = worldHours or 0, month = month, nights = nights or 0, hour = hour or 0, alive = true}
     local threat, contacts = nil, {}
     local currentObservation, observationAgeMs
-    local needWish
+    local needWish, firearmPending, firearmRefreshBlock
+    local firearmAimTarget, firearmBlocked
+    local firearmWaitingForSample = false
+    local firearmNextFireAtMs = 0
+    local selfCareWasActive = false
     local function tickSelfCare(wish, safe)
         return callbacks.selfCare ~= nil and callbacks.selfCare(wish, safe) == true
     end
@@ -34,23 +38,46 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         isDead = function(self) return not self.visible end,
     }
     local data, variables = {ProjectALifeUID = uid, ProjectALifeMaximumHealth = 1}, {}
+    local function firearmItem(item, weapon)
+        if item == nil then return nil end
+        local wrapper = {
+            getID = function() return item.id end,
+            getFullType = function() return item.fullType end,
+            getCurrentAmmoCount = function() return item.currentAmmo end,
+            getMaxAmmo = function() return item.maxAmmo end,
+            IsWeapon = function() return weapon end,
+        }
+        if weapon then
+            wrapper.getMagazineType = function() return item.magazineType end
+            wrapper.isContainsClip = function() return item.containsClip end
+            wrapper.isRoundChambered = function() return item.roundChambered end
+            wrapper.haveChamber = function() return item.hasChamber end
+        end
+        return wrapper
+    end
+    local function primaryFirearm()
+        if currentObservation == nil or currentObservation.firearmEquipmentConfirmed ~= true
+            or callbacks.nativePrimaryHandWeapon == nil then return nil end
+        return firearmItem(callbacks.nativePrimaryHandWeapon(), true)
+    end
     local shell = {
         getX = function() return observation.x end,
         getY = function() return observation.y end,
         getZ = function() return observation.z end,
-        getPrimaryHandItem = function()
-            if currentObservation == nil or currentObservation.firearmEquipmentConfirmed ~= true
-                or callbacks.nativePrimaryHandWeapon == nil then return nil end
-            local item = callbacks.nativePrimaryHandWeapon()
-            if item == nil then return nil end
-            return {
-                getID = function() return item.id end,
-                getFullType = function() return item.fullType end,
-                getCurrentAmmoCount = function() return item.currentAmmo end,
-                getMaxAmmo = function() return item.maxAmmo end,
-                isRoundChambered = function() return item.roundChambered end,
-                haveChamber = function() return item.hasChamber end,
-            }
+        getPrimaryHandItem = primaryFirearm,
+        getInventory = function()
+            local weapon = primaryFirearm()
+            if weapon == nil then return nil end
+            local magazine = callbacks.nativeReloadMagazine ~= nil
+                and firearmItem(callbacks.nativeReloadMagazine(), false) or nil
+            local items = {}
+            items.size = function() return magazine == nil and 1 or 2 end
+            items.get = function(_, index)
+                if index == 0 then return weapon end
+                if index == 1 then return magazine end
+                return nil
+            end
+            return {getItems = function() return items end}
         end,
         getForwardDirection = function()
             local direction = currentObservation and currentObservation.direction
@@ -240,7 +267,326 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             setOrder("follow", nil, nil, leader)
         end
     end
+    local function cancelFirearmAttempt(attempt)
+        if firearmPending ~= attempt then return false end
+        firearmPending = nil
+        firearmRefreshBlock = {lease = attempt.lease, sample = currentObservation}
+        firearmWaitingForSample = false
+        firearmAimTarget = nil
+        if type(callbacks.cancelFirearm) == "function" then
+            pcall(callbacks.cancelFirearm, attempt.id, attempt.lease)
+        end
+        return true
+    end
+    local function retirePendingFirearm(reason)
+        local attempt = firearmPending
+        if attempt == nil then return false end
+        cancelFirearmAttempt(attempt)
+        local action = Ledger.get(attempt.id)
+        local actorKey = uid .. ":" .. tostring(attempt.generation)
+        if action ~= nil and action.status == "running" and Ledger.activeByActor[actorKey] == attempt.id then
+            Ledger.cancelActor(uid, attempt.generation, reason)
+        end
+        return true
+    end
+    local function bodyUnavailable(sample)
+        return sample == nil or not sample.alive or sample.asleep or sample.onFloor or sample.z ~= z
+    end
+    local function finiteNumber(value)
+        return type(value) == "number" and value == value and value > -math.huge and value < math.huge
+    end
+    local function liveFreshSample(sample, ageMs)
+        return sample ~= nil and sample.alive == true and sample.asleep == false
+            and sample.onFloor == false and sample.z == z
+            and finiteNumber(sample.x) and finiteNumber(sample.y)
+            and finiteNumber(ageMs) and ageMs >= 0 and ageMs < 1250
+    end
+    local function firearmRefreshRequired(lease, primary)
+        local blocked = firearmRefreshBlock
+        if blocked == nil then return false end
+        if blocked.lease ~= lease then
+            firearmRefreshBlock = nil
+            firearmWaitingForSample = false
+            firearmAimTarget, firearmBlocked = nil, nil
+            firearmNextFireAtMs = 0
+            return false
+        end
+        local sample = currentObservation
+        if sample ~= nil and sample ~= blocked.sample and sample.generation == lease
+                and sample.firearmEquipmentConfirmed == true and primary ~= nil then
+            firearmRefreshBlock = nil
+            firearmWaitingForSample = false
+            return false
+        end
+        return true
+    end
+    local function firearmTargetCoordinates(sample, identity)
+        if type(identity) ~= "string" or type(sample.contacts) ~= "table" then return nil, nil end
+        for _, contact in ipairs(sample.contacts) do
+            if contact.identity == identity and contact.kind == "SERVER_ZOMBIE" then
+                return contact.x, contact.y
+            end
+        end
+        return nil, nil
+    end
+    local function beginFirearm(kind, weaponId, targetId)
+        if firearmPending ~= nil then return nil, "firearm_pending" end
+        if type(callbacks.submitFirearm) ~= "function" then return nil, "transport_unavailable" end
+        local sample = currentObservation
+        if sample == nil or sample.alive ~= true or sample.asleep ~= false
+            or sample.onFloor ~= false or sample.z ~= z then
+            return nil, "body_unavailable"
+        end
+        local lease = sample.generation
+        if type(lease) ~= "string" or lease == "" then return nil, "lease_unavailable" end
+        if kind ~= "aim" and kind ~= "fire" and kind ~= "reload" then return nil, "kind_invalid" end
+        if type(weaponId) ~= "number" or weaponId <= 0 or weaponId >= math.huge
+            or weaponId ~= math.floor(weaponId) then
+            return nil, "weapon_id_invalid"
+        end
+        local primary = shell:getPrimaryHandItem()
+        if firearmRefreshRequired(lease, primary) then return nil, "refresh_required" end
+        if type(callbacks.status) == "function" and callbacks.status() == "running" then
+            return nil, "movement_running"
+        end
+        local actorKey = uid .. ":" .. tostring(record.generation)
+        if Ledger.activeByActor[actorKey] ~= nil then return nil, "action_active" end
+        if primary == nil or type(primary.getID) ~= "function" or primary:getID() ~= weaponId then
+            return nil, "primary_weapon_mismatch"
+        end
+        sequence = sequence + 1
+        local id = "headless_firearm:" .. sequence
+        local startedAtMs = now()
+        local targetX, targetY = firearmTargetCoordinates(sample, targetId)
+        local attempt = {
+            id = id,
+            lease = lease,
+            generation = record.generation,
+            kind = kind,
+            targetIdentity = type(targetId) == "string" and targetId or nil,
+            actorTileX = finiteNumber(sample.x) and math.floor(sample.x) or nil,
+            actorTileY = finiteNumber(sample.y) and math.floor(sample.y) or nil,
+            targetTileX = finiteNumber(targetX) and math.floor(targetX) or nil,
+            targetTileY = finiteNumber(targetY) and math.floor(targetY) or nil,
+        }
+        local action, reason = Ledger.begin({
+            operationId = id,
+            uid = uid,
+            generation = record.generation,
+            fingerprint = id,
+            kind = kind,
+            startedAtMs = startedAtMs,
+            deadlineAtMs = startedAtMs + 3000,
+            maximumRecoveries = 0,
+            isComplete = function() return false end,
+            recover = function() return false end,
+            cancel = function() cancelFirearmAttempt(attempt) end,
+        })
+        if action == nil then return nil, reason end
+        firearmPending = attempt
+        local ok, queued = pcall(callbacks.submitFirearm, id, lease, kind, weaponId, targetId)
+        if not ok then
+            cancelFirearmAttempt(attempt)
+            Ledger.cancelActor(uid, record.generation, "local_submit_failed")
+            return nil, "local_submit_failed"
+        end
+        if queued ~= true then
+            if firearmPending == attempt then firearmPending = nil end
+            Ledger.fail(id, "local_queue_rejected")
+            return nil, "local_queue_rejected"
+        end
+        return id, "queued"
+    end
+    local function resolveFirearm(id, lease, outcome, detail)
+        local attempt = firearmPending
+        if attempt == nil or attempt.id ~= id or attempt.lease ~= lease
+            or outcome ~= "rejected" and outcome ~= "resolved" then
+            return false
+        end
+        local action = Ledger.get(id)
+        local actorKey = uid .. ":" .. tostring(record.generation)
+        if action == nil or action.status ~= "running" or Ledger.activeByActor[actorKey] ~= id then
+            return false
+        end
+        firearmPending = nil
+        firearmRefreshBlock = {lease = attempt.lease, sample = currentObservation}
+        local settled
+        if outcome == "rejected" then
+            firearmWaitingForSample = false
+            firearmAimTarget = nil
+            if (attempt.kind == "aim" or attempt.kind == "fire")
+                and attempt.targetIdentity ~= nil and attempt.actorTileX ~= nil
+                and attempt.actorTileY ~= nil and attempt.targetTileX ~= nil
+                and attempt.targetTileY ~= nil then
+                firearmBlocked = {
+                    targetIdentity = attempt.targetIdentity,
+                    actorTileX = attempt.actorTileX,
+                    actorTileY = attempt.actorTileY,
+                    targetTileX = attempt.targetTileX,
+                    targetTileY = attempt.targetTileY,
+                }
+            end
+            settled = Ledger.fail(id, detail or "server_rejected")
+        else
+            firearmWaitingForSample = true
+            if attempt.kind == "aim" and attempt.targetIdentity ~= nil then
+                firearmAimTarget = attempt.targetIdentity
+            elseif attempt.kind == "fire" and detail == "empty" then
+                firearmAimTarget = nil
+            elseif attempt.kind == "fire" and (detail == "hit" or detail == "miss") then
+                firearmNextFireAtMs = now() + 750
+            end
+            settled = Ledger.complete(id, detail or "server_resolved")
+        end
+        return settled == true
+    end
+    local function nearestFirearmTarget(sample)
+        if type(sample.contacts) ~= "table" then return nil, nil end
+        local nearest, nearestDistance
+        for _, seen in ipairs(sample.contacts) do
+            if seen.kind == "SERVER_ZOMBIE" and seen.zombie == true and seen.visible ~= false
+                and type(seen.identity) == "string" and seen.identity ~= ""
+                and seen.z == sample.z and finiteNumber(seen.x) and finiteNumber(seen.y) then
+                local dx, dy = seen.x - sample.x, seen.y - sample.y
+                local distance = math.sqrt(dx * dx + dy * dy)
+                if finiteNumber(distance) and distance <= 8
+                    and (nearestDistance == nil or distance < nearestDistance) then
+                    nearest, nearestDistance = seen, distance
+                end
+            end
+        end
+        return nearest, nearestDistance
+    end
+    local function firearmAligned(sample, target, distance)
+        if not finiteNumber(sample.direction) or distance <= 0 then return false end
+        local dx, dy = target.x - sample.x, target.y - sample.y
+        local dot = math.cos(sample.direction) * dx / distance
+            + math.sin(sample.direction) * dy / distance
+        return finiteNumber(dot) and dot >= 0.95
+    end
+    local function magazineForReload(weapon)
+        if type(shell.getInventory) ~= "function" then return nil end
+        local inventory = shell:getInventory()
+        if inventory == nil or type(inventory.getItems) ~= "function" then return nil end
+        local items = inventory:getItems()
+        if items == nil or type(items.size) ~= "function" or items:size() < 2
+            or type(items.get) ~= "function" then return nil end
+        local magazine = items:get(1)
+        if magazine == nil or type(magazine.IsWeapon) ~= "function"
+            or magazine:IsWeapon() == true or type(magazine.getID) ~= "function"
+            or type(magazine.getFullType) ~= "function"
+            or type(magazine.getCurrentAmmoCount) ~= "function"
+            or magazine:getID() == weapon:getID()
+            or magazine:getFullType() ~= weapon:getMagazineType()
+            or not finiteNumber(magazine:getCurrentAmmoCount())
+            or magazine:getCurrentAmmoCount() <= 0 then
+            return nil
+        end
+        return magazine
+    end
+    local function firearmWaitForObservation(sample, ageMs)
+        if not firearmWaitingForSample then return false end
+        local refresh = firearmRefreshBlock
+        if refresh == nil then
+            firearmWaitingForSample = false
+            return false
+        end
+        if sample.generation ~= refresh.lease then
+            firearmWaitingForSample = false
+            firearmRefreshBlock = nil
+            firearmAimTarget, firearmBlocked = nil, nil
+            firearmNextFireAtMs = 0
+            return false
+        end
+        if sample ~= refresh.sample and liveFreshSample(sample, ageMs) then
+            firearmWaitingForSample = false
+            return false
+        end
+        return true
+    end
+    local function firearmPolicy(sample, ageMs)
+        if type(Decisions.orders) == "table" and Decisions.orders[uid] ~= nil then
+            firearmAimTarget = nil
+            firearmWaitingForSample = false
+            return false, false
+        end
+        if not finiteNumber(sample.x) or not finiteNumber(sample.y) then
+            firearmAimTarget = nil
+            return false, false
+        end
+        local target, distance = nearestFirearmTarget(sample)
+        if firearmAimTarget ~= nil and (target == nil or target.identity ~= firearmAimTarget) then
+            firearmAimTarget = nil
+        end
+        local blocked = firearmBlocked
+        if blocked ~= nil and (target == nil or target.identity ~= blocked.targetIdentity
+            or math.floor(sample.x) ~= blocked.actorTileX or math.floor(sample.y) ~= blocked.actorTileY
+            or math.floor(target.x) ~= blocked.targetTileX or math.floor(target.y) ~= blocked.targetTileY) then
+            firearmBlocked = nil
+            blocked = nil
+        end
+        if firearmWaitForObservation(sample, ageMs) then return false, true end
+        if type(callbacks.submitFirearm) ~= "function" or not liveFreshSample(sample, ageMs)
+            or sample.complete ~= true or sample.firearmEquipmentConfirmed ~= true
+            or type(callbacks.status) ~= "function" or callbacks.status() == "running"
+            or firearmPending ~= nil then
+            return false, false
+        end
+        local primary = shell:getPrimaryHandItem()
+        if primary == nil or type(primary.IsWeapon) ~= "function" or primary:IsWeapon() ~= true
+            or type(primary.getID) ~= "function" or type(primary.getMagazineType) ~= "function"
+            or type(primary.isContainsClip) ~= "function" or type(primary.isRoundChambered) ~= "function"
+            or type(primary.haveChamber) ~= "function" then
+            firearmAimTarget = nil
+            return false, false
+        end
+        local lease = sample.generation
+        if type(lease) ~= "string" or lease == "" then return false, false end
+        if firearmRefreshRequired(lease, primary) then
+            return false, firearmWaitingForSample
+        end
+        if target == nil then
+            firearmAimTarget = nil
+            return false, false
+        end
+        if blocked ~= nil then return false, false end
+        if distance <= 2 then
+            firearmAimTarget = nil
+            return false, false
+        end
+        local weaponId = primary:getID()
+        if not finiteNumber(weaponId) or weaponId <= 0 or weaponId ~= math.floor(weaponId) then
+            firearmAimTarget = nil
+            return false, false
+        end
+        local chambered = primary:isRoundChambered() == true
+        if not chambered and primary:haveChamber() == true and primary:isContainsClip() ~= true then
+            local magazine = magazineForReload(primary)
+            if magazine ~= nil then
+                local id = beginFirearm("reload", weaponId)
+                return id ~= nil, false
+            end
+            firearmAimTarget = nil
+            return false, false
+        end
+        if not chambered then
+            firearmAimTarget = nil
+            return false, false
+        end
+        if firearmAimTarget == target.identity and not firearmAligned(sample, target, distance) then
+            firearmAimTarget = nil
+        end
+        if firearmAimTarget == target.identity then
+            if now() < firearmNextFireAtMs then return false, true end
+            local id = beginFirearm("fire", weaponId, target.identity)
+            return id ~= nil, false
+        end
+        local id = beginFirearm("aim", weaponId, target.identity)
+        return id ~= nil, false
+    end
     return {
+        beginFirearm = beginFirearm,
+        resolveFirearm = resolveFirearm,
         tick = function(ms, sample, ageMs, worldHours, month, nights, hour, needs)
             needWish = nil
             observation.now = ms
@@ -248,19 +594,38 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             observation.month = month or observation.month
             observation.nights = nights or observation.nights
             observation.hour = hour or observation.hour
-            Ledger.tick(1)
             local previous = currentObservation
             currentObservation, observationAgeMs = sample, ageMs
+            local attempt = firearmPending
+            if attempt ~= nil then
+                if sample ~= nil and sample.generation ~= attempt.lease then
+                    retirePendingFirearm("headless_lease_changed")
+                elseif bodyUnavailable(sample) then
+                    retirePendingFirearm(sample == nil and "headless_observation_missing"
+                        or "headless_body_unavailable")
+                end
+            end
+            Ledger.tick(1)
+            local pendingAction = firearmPending ~= nil and Ledger.get(firearmPending.id) or nil
+            if firearmPending ~= nil and (pendingAction == nil or pendingAction.status ~= "running") then
+                cancelFirearmAttempt(firearmPending)
+            end
             data.ProjectALifeSneakActive = sample ~= nil and sample.gait == "sneak" or nil
             if sample == nil then
+                firearmAimTarget, firearmBlocked = nil, nil
+                firearmWaitingForSample = false
                 refreshFollow(nil)
-                tickSelfCare(nil, false)
+                selfCareWasActive = tickSelfCare(nil, false) == true
                 return nil
             end
             observation.x, observation.y, observation.z = sample.x, sample.y, sample.z
             observation.health, observation.endurance, observation.alive = sample.health, sample.endurance, sample.alive
-            if not sample.alive or sample.asleep or sample.onFloor or sample.z ~= z then
-                tickSelfCare(nil, false)
+            if bodyUnavailable(sample) then
+                firearmAimTarget, firearmBlocked = nil, nil
+                firearmRefreshBlock = nil
+                firearmWaitingForSample = false
+                firearmNextFireAtMs = 0
+                selfCareWasActive = tickSelfCare(nil, false) == true
                 Ledger.cancelActor(uid, record.generation, "headless_body_unavailable")
                 -- The watchdog rejects action handlers for dead shells, so the
                 -- host must also stop any route that survived ledger cancellation.
@@ -269,11 +634,26 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             end
             needWish = Needs.needWish(needs)
             if sample ~= previous then applyContacts(sample) end
+            local latestTarget = nearestFirearmTarget(sample)
+            if firearmAimTarget ~= nil
+                and (latestTarget == nil or latestTarget.identity ~= firearmAimTarget) then
+                firearmAimTarget = nil
+            end
             refreshFollow(sample)
+            if type(Decisions.orders) == "table" and Decisions.orders[uid] ~= nil then
+                firearmAimTarget = nil
+                firearmWaitingForSample = false
+            end
             local selfCareSafe = sample.complete and threat == nil
-            local selfCareActive = tickSelfCare(needWish, selfCareSafe)
+            local selfCareActive = false
+            if firearmPending == nil then
+                selfCareActive = tickSelfCare(needWish, selfCareSafe)
+                selfCareWasActive = selfCareActive == true
+            elseif selfCareWasActive then
+                selfCareWasActive = tickSelfCare(nil, false) == true
+            end
             local meleeActive = false
-            if not selfCareActive and sample.meleeEquipped and callbacks.melee ~= nil then
+            if firearmPending == nil and not selfCareActive and sample.meleeEquipped and callbacks.melee ~= nil then
                 local target, nearest = nil, 1
                 for _, seen in ipairs(sample.contacts) do
                     if seen.zombie and seen.kind == "SERVER_ZOMBIE" and seen.z == sample.z then
@@ -284,7 +664,13 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
                 end
                 if target ~= nil then meleeActive = callbacks.melee(target) == true end
             end
-            local skipDecisionTick = meleeActive or (selfCareActive and selfCareSafe)
+            local firearmPolicyWait = false
+            if firearmPending == nil and not selfCareActive and not meleeActive then
+                local _, waiting = firearmPolicy(sample, ageMs)
+                firearmPolicyWait = waiting == true
+            end
+            local skipDecisionTick = firearmPending ~= nil or meleeActive or firearmPolicyWait
+                or (selfCareActive and selfCareSafe)
             if not skipDecisionTick then
                 if not sample.complete and threat == nil and followName == nil then return nil end
                 Decisions.tick(1)
@@ -294,6 +680,11 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         end,
         observed = function() return currentObservation, observationAgeMs end,
         close = function()
+            retirePendingFirearm("headless_close")
+            firearmAimTarget, firearmBlocked = nil, nil
+            firearmRefreshBlock = nil
+            firearmWaitingForSample = false
+            firearmNextFireAtMs = 0
             Ledger.cancelActor(uid, record.generation, "headless_close")
             Decisions.forget(uid, record.generation, "headless_close")
             Watchdog.unbind(uid, record.generation, "headless_close")
@@ -308,6 +699,8 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             end) ~= nil
         end,
         order = function(kind, anchor, untilMs, playerKey)
+            firearmAimTarget = nil
+            firearmWaitingForSample = false
             followName, leaderIdentity, leader.visible = nil, nil, false
             if kind == "resume" then return Decisions.clearDirectOrder(uid, record.generation) end
             if kind == "follow" then

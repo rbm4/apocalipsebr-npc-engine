@@ -6,6 +6,7 @@ import cloud.apocalipse.pz.companion.ObservationWire;
 import cloud.apocalipse.pz.companion.ActionWire;
 import cloud.apocalipse.pz.companion.SelfCareWire;
 import cloud.apocalipse.pz.companion.MeleeWire;
+import cloud.apocalipse.pz.companion.FirearmWire;
 import se.krka.kahlua.vm.JavaFunction;
 import cloud.apocalipse.pz.companion.ZombieWire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.CompanionBehavior;
@@ -213,6 +214,17 @@ public final class CompanionWorldSession implements AutoCloseable {
     public void confirmMelee(MeleeWire.Request request, boolean accepted) throws IOException {
         if (alifeBrain == null) throw new IOException("Unexpected companion melee result");
         alifeBrain.confirmMelee(request, accepted);
+    }
+
+    public boolean hasQueuedFirearm() { return alifeBrain != null && alifeBrain.hasQueuedFirearm(); }
+
+    public FirearmWire.Request dispatchFirearm() throws IOException {
+        return alifeBrain == null ? null : alifeBrain.dispatchFirearm();
+    }
+
+    public void confirmFirearm(FirearmWire.Request request, FirearmWire.Result result) throws IOException {
+        if (alifeBrain == null) throw new IOException("Unexpected companion firearm result");
+        alifeBrain.confirmFirearm(request, result);
     }
 
     /** Dispatches a self-care request on the native owner thread. */

@@ -4,6 +4,7 @@ import cloud.apocalipse.pz.companion.ObservationWire;
 import cloud.apocalipse.pz.companion.ActionWire;
 import cloud.apocalipse.pz.companion.SelfCareWire;
 import cloud.apocalipse.pz.companion.MeleeWire;
+import cloud.apocalipse.pz.companion.FirearmWire;
 import cloud.apocalipse.pz.companion.Wire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.PathTarget;
 import cloud.apocalipse.pz.npc.content.ALifeLua;
@@ -25,6 +26,8 @@ import zombie.network.GameServer;
 
 /** A-Life's scheduler and ledger choose actions; the companion transport owns execution. */
 final class ALifeBrain implements AutoCloseable {
+    private record PendingFirearm(String id, String lease, String targetIdentity, FirearmWire.Request request) { }
+
     private static final long MELEE_COOLDOWN_NANOS = 1_000_000_000L;
     private static final int NATIVE_ITEM_WORLD_VERSION = 253;
     private static final double[] RETREAT_SCALES = {1, 0.6, 0.35, 0.2};
@@ -53,7 +56,10 @@ final class ALifeBrain implements AutoCloseable {
     private ActionWire.Request activeDoor;
     private volatile ActionWire.Request queuedDoor;
     private volatile MeleeWire.Request queuedMelee;
+    private volatile PendingFirearm queuedFirearm;
     private MeleeWire.Request inFlightMelee;
+    private PendingFirearm inFlightFirearm;
+    private boolean inFlightFirearmRetired;
     private long meleeOperation;
     private long meleeCooldownStarted;
     private String lastAcceptedMeleeTarget;
@@ -90,13 +96,26 @@ final class ALifeBrain implements AutoCloseable {
             String wish = wishValue instanceof String value ? value : null;
             boolean safe = count == 2 && Boolean.TRUE.equals(frame.get(1))
                     && !walking.moving() && !routeActive && activeDoor == null && careMovementConfirmed;
-            careActive = selfCare.tick(wish, safe && queuedMelee == null && inFlightMelee == null, System.nanoTime());
+            careActive = selfCare.tick(wish, safe && queuedMelee == null && inFlightMelee == null
+                    && !firearmBusy(), System.nanoTime());
             return frame.push(careActive);
         });
         callbacks.rawset("melee", (JavaFunction) (frame, count) -> frame.push(count == 1
                 && frame.get(0) instanceof String identity && queueMelee(identity)));
+        callbacks.rawset("submitFirearm", (JavaFunction) (frame, count) -> frame.push(count == 5
+                && frame.get(0) instanceof String id && frame.get(1) instanceof String lease
+                && frame.get(2) instanceof String kind && frame.get(3) instanceof Double weaponId
+                && queueFirearm(id, lease, kind, weaponId, frame.get(4))));
+        callbacks.rawset("cancelFirearm", (JavaFunction) (frame, count) -> {
+            if (count == 2 && frame.get(0) instanceof String id && frame.get(1) instanceof String lease) {
+                cancelFirearm(id, lease);
+            }
+            return frame.push(true);
+        });
         callbacks.rawset("nativePrimaryHandWeapon",
                 (JavaFunction) (frame, count) -> frame.push(nativePrimaryHandWeapon()));
+        callbacks.rawset("nativeReloadMagazine",
+                (JavaFunction) (frame, count) -> frame.push(nativeReloadMagazine()));
         callbacks.rawset("retreatTarget", (JavaFunction) (frame, count) -> frame.push(
                 count == 4 && frame.get(0) instanceof Double x && frame.get(1) instanceof Double y
                         && frame.get(2) instanceof Double threatX && frame.get(3) instanceof Double threatY
@@ -145,12 +164,7 @@ final class ALifeBrain implements AutoCloseable {
     }
 
     private KahluaTable nativePrimaryHandWeapon() {
-        long age = System.nanoTime() - observationSentAt;
-        if (GameServer.server || !hasObservationTimestamp || age < 0
-                || age >= ObservationWire.MAX_AGE_MS * 1_000_000L || observation == null
-                || !Boolean.TRUE.equals(observation.rawget("firearmEquipmentConfirmed"))
-                || walking.actor().getPrimaryHandItem() != firearmMirrorWeapon
-                || firearmMirrorWeapon == null) {
+        if (!firearmMirrorConfirmed()) {
             return null;
         }
         HandWeapon weapon = firearmMirrorWeapon;
@@ -159,9 +173,34 @@ final class ALifeBrain implements AutoCloseable {
         view.rawset("fullType", weapon.getFullType());
         view.rawset("currentAmmo", (double) weapon.getCurrentAmmoCount());
         view.rawset("maxAmmo", (double) weapon.getMaxAmmo());
+        view.rawset("magazineType", weapon.getMagazineType());
+        view.rawset("containsClip", weapon.isContainsClip());
         view.rawset("roundChambered", weapon.isRoundChambered());
         view.rawset("hasChamber", weapon.haveChamber());
         return view;
+    }
+
+    private KahluaTable nativeReloadMagazine() {
+        if (!firearmMirrorConfirmed() || firearmMirrorMagazine == null
+                || findInventoryItem(walking.actor().getInventory(), firearmMirrorMagazine.getID())
+                != firearmMirrorMagazine) {
+            return null;
+        }
+        KahluaTable view = lua.table();
+        view.rawset("id", (double) firearmMirrorMagazine.getID());
+        view.rawset("fullType", firearmMirrorMagazine.getFullType());
+        view.rawset("currentAmmo", (double) firearmMirrorMagazine.getCurrentAmmoCount());
+        view.rawset("maxAmmo", (double) firearmMirrorMagazine.getMaxAmmo());
+        return view;
+    }
+
+    private boolean firearmMirrorConfirmed() {
+        long age = System.nanoTime() - observationSentAt;
+        return !GameServer.server && hasObservationTimestamp && age >= 0
+                && age < ObservationWire.MAX_AGE_MS * 1_000_000L && observation != null
+                && Boolean.TRUE.equals(observation.rawget("firearmEquipmentConfirmed"))
+                && firearmMirrorWeapon != null
+                && walking.actor().getPrimaryHandItem() == firearmMirrorWeapon;
     }
 
     private boolean reconcileFirearmEquipment(ObservationWire.FirearmEquipment equipment) {
@@ -340,7 +379,7 @@ final class ALifeBrain implements AutoCloseable {
     }
 
     private boolean start(double x, double y, double z, String pace) {
-        if (queuedMelee != null || inFlightMelee != null) return false;
+        if (queuedMelee != null || inFlightMelee != null || firearmBusy()) return false;
         var gait = routeGait(pace);
         if (gait == null) return false;
         if (!Double.isFinite(x) || !Double.isFinite(y) || z != floor || walking.moving()) return false;
@@ -461,6 +500,7 @@ final class ALifeBrain implements AutoCloseable {
                 && now - observationSentAt < ObservationWire.MAX_AGE_MS * 1_000_000L
                 && !careActive && !selfCare.hasQueued() && !walking.moving() && !routeActive
                 && activeDoor == null && careMovementConfirmed && !stopRequested
+                && !firearmBusy()
                 && walking.actor().getZi() == floor && walking.actor().getCurrentSquare() != null;
     }
 
@@ -501,6 +541,170 @@ final class ALifeBrain implements AutoCloseable {
         meleeCooldownStarted = System.nanoTime();
         lastAcceptedMeleeTarget = accepted ? "z:" + request.zombieId() + ":" + request.zombieInstance() : null;
         LoginSession.event(accepted ? "ALIFE_MELEE_ACCEPTED" : "ALIFE_MELEE_REJECTED", Long.toString(request.operation()));
+    }
+
+    private boolean queueFirearm(String id, String lease, String kindName, Double weaponValue,
+                                 Object targetValue) {
+        long operation = parseFirearmOperation(id);
+        if (operation <= 0 || lease.isEmpty() || observation == null
+                || !lease.equals(observation.rawget("generation"))) return false;
+        FirearmWire.Kind kind = switch (kindName) {
+            case "aim" -> FirearmWire.Kind.AIM;
+            case "fire" -> FirearmWire.Kind.FIRE;
+            case "reload" -> FirearmWire.Kind.RELOAD;
+            default -> null;
+        };
+        if (kind == null || weaponValue == null || !Double.isFinite(weaponValue)
+                || weaponValue <= 0 || weaponValue > Integer.MAX_VALUE
+                || weaponValue != Math.rint(weaponValue) || firearmBusy()
+                || !firearmStateSafe(System.nanoTime())) return false;
+        int weaponId = weaponValue.intValue();
+        if (firearmMirrorWeapon == null || firearmMirrorWeapon.getID() != weaponId) return false;
+
+        short targetId = -1;
+        int targetInstance = 0;
+        String targetIdentity = null;
+        if (kind == FirearmWire.Kind.RELOAD) {
+            InventoryItem magazine = firearmMirrorMagazine;
+            if (targetValue != null || magazine == null || magazine.getID() == 0
+                    || magazine.getID() == weaponId
+                    || findInventoryItem(walking.actor().getInventory(), magazine.getID()) != magazine) return false;
+            targetInstance = magazine.getID();
+        } else {
+            if (!(targetValue instanceof String identity) || identity.isEmpty() || meleeSnapshot == null) return false;
+            ObservationWire.Contact match = null;
+            for (var contact : meleeSnapshot.contacts()) {
+                if (contact.kind() != ObservationWire.Kind.SERVER_ZOMBIE || contact.z() != floor
+                        || !contact.identity().equals(identity)) continue;
+                if (match != null) return false;
+                match = contact;
+            }
+            if (match == null || match.id() < 0) return false;
+            targetId = match.id();
+            targetInstance = match.instance();
+            targetIdentity = identity;
+        }
+
+        short actorId = walking.actor().getOnlineID();
+        if (actorId < 0) return false;
+        var request = new FirearmWire.Request(operation, actorId, firearmMirrorActorInstance,
+                weaponId, kind, targetId, targetInstance);
+        queuedFirearm = new PendingFirearm(id, lease, targetIdentity, request);
+        return true;
+    }
+
+    private static long parseFirearmOperation(String id) {
+        String prefix = "headless_firearm:";
+        if (!id.startsWith(prefix)) return 0;
+        String suffix = id.substring(prefix.length());
+        if (suffix.isEmpty()) return 0;
+        for (int index = 0; index < suffix.length(); index++) {
+            if (suffix.charAt(index) < '0' || suffix.charAt(index) > '9') return 0;
+        }
+        try {
+            return Long.parseLong(suffix);
+        } catch (NumberFormatException invalid) {
+            return 0;
+        }
+    }
+
+    private boolean firearmStateSafe(long now) {
+        return firearmMirrorConfirmed() && meleeSnapshot != null && meleeSnapshot.alive()
+                && !meleeSnapshot.asleep() && !meleeSnapshot.onFloor() && meleeSnapshot.z() == floor
+                && now - observationSentAt >= 0
+                && now - observationSentAt < ObservationWire.MAX_AGE_MS * 1_000_000L
+                && !walking.moving() && !routeActive && !stopRequested
+                && requestedFacing == null && pendingFacingConfirmation == null
+                && activeDoor == null && queuedDoor == null && walking.waitingDoor() == null
+                && queuedMelee == null && inFlightMelee == null
+                && !careActive && !selfCare.hasQueued() && careMovementConfirmed
+                && walking.actor().getZi() == floor && walking.actor().getCurrentSquare() != null;
+    }
+
+    private boolean firearmTargetCurrent(PendingFirearm pending) {
+        FirearmWire.Request request = pending.request();
+        if (request.kind() == FirearmWire.Kind.RELOAD) {
+            InventoryItem magazine = firearmMirrorMagazine;
+            return pending.targetIdentity() == null && request.targetId() == -1 && magazine != null
+                    && request.reloadMagazineId() != 0 && request.reloadMagazineId() != request.weaponId()
+                    && magazine.getID() == request.reloadMagazineId()
+                    && findInventoryItem(walking.actor().getInventory(), magazine.getID()) == magazine;
+        }
+        if (pending.targetIdentity() == null || meleeSnapshot == null) return false;
+        int matches = 0;
+        for (var contact : meleeSnapshot.contacts()) {
+            if (contact.kind() == ObservationWire.Kind.SERVER_ZOMBIE && contact.z() == floor
+                    && contact.identity().equals(pending.targetIdentity())
+                    && contact.id() == request.targetId() && contact.instance() == request.targetInstance()) {
+                matches++;
+            }
+        }
+        return matches == 1;
+    }
+
+    private void resolveFirearmInLua(PendingFirearm pending, String outcome, String detail) throws IOException {
+        lua.call(runtime.rawget("resolveFirearm"), pending.id(), pending.lease(), outcome, detail);
+    }
+
+    boolean hasQueuedFirearm() { return queuedFirearm != null; }
+
+    FirearmWire.Request dispatchFirearm() throws IOException {
+        PendingFirearm pending = queuedFirearm;
+        if (pending == null) return null;
+        queuedFirearm = null;
+        FirearmWire.Request request = pending.request();
+        if (inFlightFirearm != null || observation == null
+                || !pending.lease().equals(observation.rawget("generation"))
+                || request.actorId() != walking.actor().getOnlineID()
+                || request.actorInstance() != firearmMirrorActorInstance
+                || firearmMirrorWeapon == null || request.weaponId() != firearmMirrorWeapon.getID()
+                || !firearmStateSafe(System.nanoTime()) || !firearmTargetCurrent(pending)) {
+            resolveFirearmInLua(pending, "rejected", "dispatch_state_changed");
+            return null;
+        }
+        inFlightFirearm = pending;
+        inFlightFirearmRetired = false;
+        return request;
+    }
+
+    private void cancelFirearm(String id, String lease) {
+        PendingFirearm queued = queuedFirearm;
+        if (queued != null && queued.id().equals(id) && queued.lease().equals(lease)) {
+            queuedFirearm = null;
+        }
+        PendingFirearm inFlight = inFlightFirearm;
+        if (inFlight != null && inFlight.id().equals(id) && inFlight.lease().equals(lease)) {
+            inFlightFirearmRetired = true;
+        }
+    }
+
+    void confirmFirearm(FirearmWire.Request request, FirearmWire.Result result) throws IOException {
+        PendingFirearm pending = inFlightFirearm;
+        if (pending == null || !pending.request().equals(request) || result.operation() != request.operation()) {
+            throw new IOException("Companion firearm operation mismatch");
+        }
+        try {
+            if (inFlightFirearmRetired) return;
+            String outcome;
+            String detail;
+            switch (result.status()) {
+                case RESOLVED -> { outcome = "resolved"; detail = "server_resolved"; }
+                case HIT -> { outcome = "resolved"; detail = "hit"; }
+                case MISS -> { outcome = "resolved"; detail = "miss"; }
+                case EMPTY -> { outcome = "resolved"; detail = "empty"; }
+                case UNSUPPORTED -> { outcome = "rejected"; detail = "unsupported"; }
+                case REJECTED -> { outcome = "rejected"; detail = "server_rejected"; }
+                default -> throw new IOException("Unknown companion firearm result");
+            }
+            resolveFirearmInLua(pending, outcome, detail);
+        } finally {
+            inFlightFirearm = null;
+            inFlightFirearmRetired = false;
+        }
+    }
+
+    private boolean firearmBusy() {
+        return queuedFirearm != null || inFlightFirearm != null;
     }
 
     SelfCareWire.Request dispatchSelfCare() { return selfCare.dispatch(System.nanoTime()); }
@@ -628,7 +832,7 @@ final class ALifeBrain implements AutoCloseable {
             }
         }
         // Facing is a stationary movement sample. Never replace an in-flight route or a stop.
-        if (requestedFacing != null && queuedMelee == null && inFlightMelee == null
+        if (requestedFacing != null && queuedMelee == null && inFlightMelee == null && !firearmBusy()
                 && !walking.moving() && movementConfirmed && !awaitingStop && !stopRequested
                 && observationSentAt > lastFacingSentAt
                 && observation != null && Boolean.TRUE.equals(observation.rawget("alive"))
@@ -663,6 +867,9 @@ final class ALifeBrain implements AutoCloseable {
         } catch (IOException failure) {
             LoginSession.event("ALIFE_CLEANUP_FAILED", failure.getMessage());
         } finally {
+            queuedFirearm = null;
+            inFlightFirearm = null;
+            inFlightFirearmRetired = false;
             try {
                 clearFirearmMirror();
             } catch (RuntimeException failure) {

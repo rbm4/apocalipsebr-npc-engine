@@ -12,12 +12,14 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.StringJoiner;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import se.krka.kahlua.vm.KahluaTable;
 
 /** The launching operator's stdin feeds one lease. Only its native owner applies commands. */
 final class ALifeControl implements AutoCloseable {
-    enum Kind { HOLD, PATROL, FOLLOW, PROFILE, RESUME, STATUS }
+    enum Kind { HOLD, PATROL, FOLLOW, PROFILE, RESUME, STATUS, CONTAINER }
 
     record Anchor(int x, int y, int z) {
         static Anchor parse(String value) {
@@ -38,6 +40,7 @@ final class ALifeControl implements AutoCloseable {
                 case PATROL -> new Command(kind, null, Anchor.parse(required(value)));
                 case FOLLOW -> new Command(kind, player(value), null);
                 case PROFILE -> new Command(kind, profile(value), null);
+                case CONTAINER -> new Command(kind, required(value), null);
                 default -> {
                     if (value != null) throw new IllegalArgumentException();
                     yield new Command(kind, null, null);
@@ -54,7 +57,7 @@ final class ALifeControl implements AutoCloseable {
                 case FOLLOW -> new State(profile, Kind.FOLLOW, anchor, command.argument());
                 case PROFILE -> new State(command.argument(), order, anchor, leader);
                 case RESUME -> new State(profile, Kind.RESUME, anchor, null);
-                case STATUS -> this;
+                case STATUS, CONTAINER -> this;
             };
         }
     }
@@ -124,6 +127,10 @@ final class ALifeControl implements AutoCloseable {
             status();
             return;
         }
+        if (command.kind() == Kind.CONTAINER) {
+            if (!brain.queueContainer(command.argument())) LoginSession.event("ALIFE_CONTAINER_REJECTED", "unavailable_or_invalid");
+            return;
+        }
         if (command.anchor() != null && !brain.validAnchor(command.anchor(), true)) {
             LoginSession.event("ALIFE_CONTROL_REJECTED", "patrol_anchor_unavailable");
             return;
@@ -155,7 +162,35 @@ final class ALifeControl implements AutoCloseable {
                 "order=" + state.order().name().toLowerCase(Locale.ROOT), "active=" + runtime.rawget("active"),
                 "module=" + runtime.rawget("module"), "state=" + runtime.rawget("kind"), "intent=" + runtime.rawget("intent"),
                 "action=" + runtime.rawget("action"), "anchor=" + (state.anchor() == null ? "admission" : state.anchor()),
-                "leader=" + (state.leader() == null ? "none" : state.leader()));
+                "leader=" + (state.leader() == null ? "none" : state.leader()), "need=" + runtime.rawget("needWish"));
+        worldStatus();
+    }
+
+    private void worldStatus() throws IOException {
+        var view = brain.worldObserved();
+        if (view == null) {
+            LoginSession.event("ALIFE_WORLD_VIEW", "unavailable");
+            return;
+        }
+        var rooms = (KahluaTable) view.rawget("rooms");
+        for (int index = 1; rooms.rawget((double) index) instanceof KahluaTable room; index++) {
+            LoginSession.event("ALIFE_WORLD_ROOM", "id=" + room.rawget("id"), "revision=" + room.rawget("revision"),
+                    "name=" + room.rawget("name"));
+        }
+        var containers = (KahluaTable) view.rawget("containers");
+        for (int index = 1; containers.rawget((double) index) instanceof KahluaTable container; index++) {
+            var items = (KahluaTable) container.rawget("items");
+            var inventory = new StringJoiner(",");
+            for (int itemIndex = 1; items.rawget((double) itemIndex) instanceof KahluaTable item; itemIndex++) {
+                inventory.add(item.rawget("id") + ":" + item.rawget("type"));
+            }
+            LoginSession.event("ALIFE_WORLD_CONTAINER", "type=" + container.rawget("type"),
+                    "id=" + container.rawget("id"), "revision=" + container.rawget("revision"),
+                    "room=" + container.rawget("roomId"), "complete=" + container.rawget("contentsComplete"),
+                    "sample=" + view.rawget("sample"),
+                    "items=" + inventory);
+        }
+        LoginSession.event("ALIFE_WORLD_VIEW", "complete=" + view.rawget("complete"));
     }
 
     private State load() {
@@ -168,7 +203,8 @@ final class ALifeControl implements AutoCloseable {
             var order = Kind.valueOf(required(properties.getProperty("order")));
             var anchorText = properties.getProperty("anchor");
             var anchor = anchorText == null ? null : Anchor.parse(anchorText);
-            if (order == Kind.PROFILE || order == Kind.STATUS || order == Kind.PATROL && anchor == null) {
+            if (order == Kind.PROFILE || order == Kind.STATUS || order == Kind.CONTAINER
+                    || order == Kind.PATROL && anchor == null) {
                 throw new IllegalArgumentException();
             }
             return new State(profile(properties.getProperty("profile")), order, anchor,

@@ -114,7 +114,7 @@
             <activation><os><family>Windows</family></os></activation>
             <properties>
                 <pz.it.home>Z:/SteamLibrary/steamapps/common/ProjectZomboid</pz.it.home>
-                <pz.game.jar>${project.basedir}/../fep-npc-engine-jar/projectzomboid.jar</pz.game.jar>
+                <pz.game.jar>${pz.it.home}/projectzomboid.jar</pz.game.jar>
             </properties>
         </profile>
         <profile>

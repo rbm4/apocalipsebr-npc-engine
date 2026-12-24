@@ -16,6 +16,22 @@ class ALifeSelfCareTest {
             new SelfCareWire.Item(43, SelfCareWire.Kind.DRINK)), 0, false, false);
 
     @Test
+    void scavengingUsesTheFreshInventoryToFindMissingSupplies() {
+        var care = new ALifeSelfCare((short) 7);
+        assertNull(care.scavengeNeed("drink", 100));
+        care.observe(new SelfCareWire.View(List.of(), 0, false, false), 100);
+        assertEquals(SelfCareWire.Kind.DRINK, care.scavengeNeed("drink", 100));
+        assertEquals(SelfCareWire.Kind.EAT, care.scavengeNeed("food", 100));
+        assertNull(care.scavengeNeed("rest", 100));
+        assertFalse(care.observedAfter(100));
+        care.observe(VIEW, 200);
+        assertTrue(care.observedAfter(100));
+        assertNull(care.scavengeNeed("drink", 200));
+        assertNull(care.scavengeNeed("food", 200));
+        assertNull(care.scavengeNeed("drink", 200 + FRESHNESS_NANOS));
+    }
+
+    @Test
     void testEligibleWishesSelectFirstMatchingViewItem() {
         long now = 1_000_000;
         ALifeSelfCare drink = new ALifeSelfCare((short) 7);

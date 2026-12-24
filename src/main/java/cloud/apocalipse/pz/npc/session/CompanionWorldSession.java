@@ -7,6 +7,7 @@ import cloud.apocalipse.pz.companion.ActionWire;
 import cloud.apocalipse.pz.companion.SelfCareWire;
 import cloud.apocalipse.pz.companion.MeleeWire;
 import cloud.apocalipse.pz.companion.FirearmWire;
+import cloud.apocalipse.pz.companion.ContainerActionWire;
 import se.krka.kahlua.vm.JavaFunction;
 import cloud.apocalipse.pz.companion.ZombieWire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.CompanionBehavior;
@@ -172,7 +173,7 @@ public final class CompanionWorldSession implements AutoCloseable {
         }
         applyZombies(result.zombies(), sentAt);
         alifeBrain.observe(result.snapshot(), result.needs(), result.selfCare(), result.meleeEquipment(),
-                result.firearmEquipment(), Long.toString(generation), sentAt);
+                result.firearmEquipment(), result.equipCandidate(), result.nearbyWorld(), Long.toString(generation), sentAt);
     }
 
     private Wire.MovementRequest movementSample(PlayerPacket update) {
@@ -201,6 +202,17 @@ public final class CompanionWorldSession implements AutoCloseable {
     public Wire.MovementRequest pendingMovement() { return pendingMovement; }
     public boolean hasQueuedAction() { return alifeBrain != null && alifeBrain.hasQueuedDoor(); }
     public ActionWire.Request dispatchAction() { return alifeBrain.dispatchDoor(); }
+
+    public boolean hasQueuedContainer() { return alifeBrain != null && alifeBrain.hasQueuedContainer(); }
+
+    public ContainerActionWire.Request dispatchContainer() {
+        return alifeBrain == null ? null : alifeBrain.dispatchContainer();
+    }
+
+    public void confirmContainer(ContainerActionWire.Request request, ContainerActionWire.Result result) throws IOException {
+        if (alifeBrain == null) throw new IOException("Unexpected companion container result");
+        alifeBrain.confirmContainer(request, result);
+    }
 
     /** Returns whether a self-care request is ready for transport. */
     public boolean hasQueuedSelfCare() { return alifeBrain != null && alifeBrain.hasQueuedSelfCare(); }

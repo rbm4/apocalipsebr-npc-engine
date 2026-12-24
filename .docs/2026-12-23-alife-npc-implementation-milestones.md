@@ -129,6 +129,22 @@ actions, and persists inventory through the existing player mutation path.
 
 **Scope.** Add a bounded, read-only spatial and inventory view for squares, rooms, buildings, containers and items. Expose stable identifiers and revisions. Connect open and transfer actions through validated, atomic server operations, then enable supported search and scavenging planners. Add sound, damage and world clues where the active planners consume them. Add selection and equip of an already-owned item by stable identity. A-Life waits for a server-confirmed native equipment update before using the item.
 
+**First slice.** Observation v9 advertises one eligible carried firearm by native item ID and actor instance. When a visible threat is beyond melee range, an idle A-Life companion can request that weapon. The server validates the active actor, stationarity and ownership in the root inventory before equipping it. The action result acknowledges the request. Only a newer equipment observation of the same item makes it available for combat. `CompanionServerIT#bundledALifeWaitsForOwnedWeaponEquipObservationBeforeAiming` withholds equipment confirmation while continuing to deliver fresh body and contact observations.
+
+**Nearby world observations.** Observation v10 adds a detached room and container view for visible, streamed squares within five tiles on the companion's floor. The server samples at most once per second per lease. Room IDs come from the native map definition. A world container instance keeps its assigned ID across observations and object-list reordering. A reconstructed or replaced instance gets a new ID. Revisions are scoped to the server world runtime and advance when the reported room metadata or container contents change. Lua receives IDs and revisions as strings to retain 64-bit precision.
+
+The view carries up to 12 rooms, 8 containers, and 16 root items per container. An unexplored container has no item listing. Truncated contents are marked incomplete, so their revision describes the reported view. A-Life discards stale samples and samples more than two tiles from the current body. `CompanionServerIT#bundledALifeObservesContainerContentsChangeAtTheSameIdentity` adds and removes an item on the server and checks the Lua view via the A-Life console.
+
+**Opening and taking items.** Protocol v21 adds `OPEN` and `TAKE` for an adjacent, observed world-object container. The simulation owner checks lease ownership, a stationary body, streamed reach and visibility, container access, and the current revision. `OPEN` uses the native loot-fill path for an unexplored container. `TAKE` requires a complete contents view and moves one whole item instance into the companion's root inventory after checking capacity. The server refreshes the view after each result. Exact retries of the latest operation return its recorded reply within the lease. Conflicting and older operations are fenced. This history covers live requests and retries. It has no durable transaction across a server crash and the independent world and player saves.
+
+The A-Life runtime exposes `requestContainer` and `containerResult`. For the enabled A-Life console, use `container open <id> <revision>`, `container take <id> <revision> <itemId>`, and `container retry`.
+
+**Autonomous scavenging.** A companion with an authoritative first-aid, hunger, or thirst need can search nearby observed containers when its fresh inventory view lacks a usable supply. Observation v11 includes the native server's self-care eligibility for each item, so the planner can distinguish a usable water bottle from an empty or tainted one. It prefers containers with a matching item and can open unexplored containers. It walks to an adjacent square and uses the latest revision for the transfer. A stale result waits for a fresh view before choosing again. A rejected container has a short retry delay, and a threat or direct order interrupts the approach and cancels a queued request. After taking an item, the companion waits for inventory confirmation before scavenging again, and the existing self-care path applies treatment or consumes the supply. This slice searches within observation range.
+
+`CompanionServerIT#bundledALifeWalksToAContainerAndUsesTheScavengedBandage` stages a container three tiles away and checks one autonomous transfer followed by native treatment. The Kahlua regression exercises a stale transfer, selecting a replacement item, and interruption of an active approach.
+
+`CompanionServerIT#bundledALifeScavengesAndDrinksWater` and `CompanionServerIT#bundledALifeScavengesAndEatsFood` advance the server clock through each need, then verify the item leaves a nearby container once and is consumed. The water scenario also places an empty bottle in the source container.
+
 **Done when.** A scavenger identifies a real container, reaches it and obtains a needed item. It replans when contents change, vanish or no longer fit. Competing transfers and reconnects preserve inventory consistency.
 
 ## 11. Group behavior, social actions and memory
@@ -144,6 +160,17 @@ actions, and persists inventory through the existing player mutation path.
 **Done when.** Each enabled activity has a dedicated live scenario that demonstrates its server-side effect, observer presentation and interruption behavior. Construction verifies material use and world state. Vehicle scenarios verify occupancy and movement authority.
 
 ## Verification across milestones
+
+- The current companion wire is lockstep v22. Reload starts with a pending reply, receives observations between polls, and can commit only on a matching poll after the reload interval. A cancellation or retired lease ends presentation without consuming the source magazine. Aim presentation expires on the server and also clears when observations lose the target, movement resumes, or the lease is released.
+- `CompanionServerIT` includes autonomous self-care, needs save/restart, melee, and firearm acceptance scenarios. Run them against the same 42.23.0 archive and the current shaded agent and engine in an isolated non-Steam installation. The needs restart scenario also requires `NPC_IT_ISOLATED_POSTGRES_URL` pointing to an isolated loopback `companion_fixture` database.
+
+  ```powershell
+  mvn verify -Pserver-bridge-integration '-Dit.test=CompanionServerIT#bundledALifeTreatsAndConsumesThenInterruptsRest+bundledALifeRestoresNeedReliefAfterSaveAndServerRestart+bundledALifeLandsOneMeleeHitAndRelaysTheAttack+bundledALifeSettlesFirearmResultsReloadAndAimCleanup+bundledALifeWaitsForOwnedWeaponEquipObservationBeforeAiming' '-Dpz.it.agent.jar=Z:/git/Github/apocalipsebr-zomboid-patches/target/apocbr-agent.jar'
+  ```
+
+  To run the nearby-world scenario by itself, use `-Dit.test=CompanionServerIT#bundledALifeObservesContainerContentsChangeAtTheSameIdentity` with the same profile and packaged agent.
+
+  Use `-Dit.test=CompanionServerIT#bundledALifeRejectsStaleContainerTransfersAndReplaysWithoutDuplicatingItems` for native opening, stale revision rejection, and transfer retry coverage.
 
 - Run the relevant Kahlua and Java tests with Java 25 and the original B42.23.0 game archive. Exercise the packaged Lua fork through the isolated `CompanionServerIT` harness when verifying gameplay.
 - For wire changes, update both codecs and golden fixtures and verify the behavior of peers with different capability support.

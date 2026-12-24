@@ -335,6 +335,7 @@ public final class LoginSession {
                         "speed=" + prediction.speed, "gait=" + gait);
             }
         }
+        if (goal == Goal.CHARACTER && stage == Stage.HOLDING) observeCombatPresentation(type, payload.bb);
         if (character != null && (stage == Stage.ADMITTING_CHARACTER || stage == Stage.HOLDING && coexistence == null)) {
             switch (character.receive(transport, type, payload)) {
                 case ADVANCED -> deadline = System.nanoTime() + config.timeout().toNanos();
@@ -355,6 +356,35 @@ public final class LoginSession {
             }
         }
         return null;
+    }
+
+    private static void observeCombatPresentation(PacketType type, ByteBuffer payload) {
+        if (type == PacketType.PlayerHit && payload.remaining() >= Short.BYTES) {
+            event("PLAYER_ATTACK_OBSERVED", Short.toString(payload.getShort(payload.position())));
+        } else if (type == PacketType.State) {
+            var state = payload.duplicate();
+            // StatePacket: position, character identity and type, state class, then parameters and stage.
+            int prefix = 3 * Float.BYTES + Short.BYTES + Byte.BYTES;
+            if (state.remaining() < prefix + Short.BYTES + Integer.BYTES) return;
+            state.position(state.position() + 3 * Float.BYTES);
+            short actor = state.getShort();
+            state.get();
+            try {
+                String name = new ByteBufferReader(state).getUTF();
+                String pose = switch (name) {
+                    case "zombie.ai.states.PlayerAimState" -> "AIM";
+                    case "zombie.ai.states.PlayerActionsState" -> "ACTION";
+                    default -> null;
+                };
+                if (pose == null || state.remaining() < Integer.BYTES) return;
+                int stage = state.getInt(state.limit() - Integer.BYTES);
+                if (stage == zombie.ai.State.Stage.Enter.ordinal() || stage == zombie.ai.State.Stage.Exit.ordinal()) {
+                    event("PLAYER_POSE_OBSERVED", actor + " " + pose + " " + zombie.ai.State.Stage.values()[stage]);
+                }
+            } catch (java.nio.BufferUnderflowException ignored) {
+                // Ignore truncated presentation packets in the passive observer.
+            }
+        }
     }
 
     private void hold() {

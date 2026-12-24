@@ -61,6 +61,8 @@ class CompanionServerIT {
     private boolean routeDoorFixture;
     private boolean gaitFixture;
     private boolean orderFixture;
+    private boolean alifeActionsFixture;
+    private String actionServerLog;
     private String fixturePostgres;
     private final String fixtureUsername = "fixturebot" + UUID.randomUUID().toString().substring(0, 8);
 
@@ -526,6 +528,476 @@ class CompanionServerIT {
         }
     }
 
+    @Test
+    void bundledALifeTreatsAndConsumesThenInterruptsRest() throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = awaitIngress(server);
+             var host = actionHost("alife-care")) {
+            bindHeldActor(server, host);
+            action(server, "care", "CARE_READY");
+            host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT BANDAGE 1 COMPLETED", SESSION);
+            action(server, "advance 7", "CLOCK_ADVANCED");
+            host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT DRINK 2 COMPLETED", SESSION);
+            assertEquals("0.5 true true false", action(server, "inspect-care", "CARE_STATE"),
+                    "A timed drink must use exactly one serving and a bandage must be consumed");
+
+            action(server, "food", "FOOD_READY");
+            action(server, "advance 7", "CLOCK_ADVANCED");
+            host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT EAT 3 COMPLETED", SESSION);
+            host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT DRINK 4 COMPLETED", SESSION);
+            host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT REST 5 RUNNING", SESSION);
+            action(server, "target", "ACTION_TARGET");
+            host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT REST 5 CANCELLED", SESSION);
+            assertEquals("0.25 true true true", action(server, "inspect-care", "CARE_STATE"));
+            assertFalse(host.has("REST 5 COMPLETED"), "The interrupted rest must not apply relief");
+            assertHealthyALife(host);
+            finishActionServer(server);
+        }
+    }
+
+    @Test
+    void bundledALifeRestoresNeedReliefAfterSaveAndServerRestart() throws Exception {
+        fixturePostgres = System.getenv("NPC_IT_ISOLATED_POSTGRES_URL");
+        org.junit.jupiter.api.Assumptions.assumeTrue(fixturePostgres != null,
+                "An isolated PostgreSQL companion_fixture database is required");
+        if (!fixturePostgres.matches("jdbc:postgresql://127\\.0\\.0\\.1:[0-9]+/companion_fixture(?:\\?.*)?")) {
+            throw new IllegalArgumentException("Use an isolated loopback companion_fixture database");
+        }
+        prepareActionFixture();
+        double thirstAfterDrink;
+        try (var server = actionServer("cycle-server"); var ingress = awaitIngress(server)) {
+            server.command("adduser " + fixtureUsername + " " + password);
+            server.await("User " + fixtureUsername + " created", SESSION);
+            try (var host = actionHost("alife-needs")) {
+                bindHeldActor(server, host);
+                double before = need(action(server, "inspect-needs", "NEEDS"), 1);
+                assertTrue(before < 50, "The companion must start below the drink threshold");
+                action(server, "care", "CARE_READY");
+                host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT BANDAGE 1 COMPLETED", SESSION);
+                action(server, "advance 7", "CLOCK_ADVANCED");
+                host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT DRINK 2 COMPLETED", SESSION);
+                thirstAfterDrink = need(action(server, "inspect-needs", "NEEDS"), 1);
+                assertEquals(before + 7 * 6.5 - 45, thirstAfterDrink, 2.0);
+                host.abort();
+                server.await("NPC_COMPANION_ACTOR_RELEASED keyId=fixture-one", SESSION);
+            }
+            finishActionServer(server);
+        }
+        try (var server = actionServer("restored-server"); var ingress = awaitIngress(server)) {
+            action(server, "advance 24", "CLOCK_ADVANCED");
+            try (var host = actionHost("alife-needs-restored")) {
+                bindHeldActor(server, host);
+                assertEquals(thirstAfterDrink, need(action(server, "inspect-needs", "NEEDS"), 1), 2.0,
+                        "A fresh lease must restore relief without charging the day the actor was absent");
+                assertFalse(host.has("NPC_EVENT ALIFE_SELF_CARE_RESULT DRINK"));
+                assertHealthyALife(host);
+            }
+            finishActionServer(server);
+        }
+    }
+
+    @Test
+    void bundledALifeLandsOneMeleeHitAndRelaysTheAttack() throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = awaitIngress(server);
+             var observer = actionObserver(server); var host = actionHost("alife-melee")) {
+            observer.awaitAdmission(SESSION);
+            String id = bindHeldActor(server, host);
+            String distant = action(server, "target", "ACTION_TARGET").split(" ")[0];
+            host.await("NPC_EVENT ALIFE_CONTACT z:" + distant + ":", SESSION);
+            action(server, "remove-target", "ACTION_TARGET_REMOVED");
+            host.await("NPC_EVENT ALIFE_CONTACT_CLEARED z:" + distant + ":", SESSION);
+            assertFalse(host.has("NPC_EVENT ALIFE_MELEE_ACCEPTED"), "An out-of-range zombie must not be hit");
+
+            action(server, "melee", "ACTION_TARGET");
+            host.await("NPC_EVENT ALIFE_MELEE_ACCEPTED 1", SESSION);
+            String[] damage = server.awaitEventLine("NPC_FIXTURE_MELEE_DAMAGE ", SESSION).split(" ");
+            assertTrue(Double.parseDouble(damage[2]) < Double.parseDouble(damage[1]));
+            observer.await("NPC_EVENT PLAYER_ATTACK_OBSERVED " + id, SESSION);
+            host.awaitCount("NPC_EVENT ALIFE_CONTACT_CLEARED ", 2, SESSION);
+            assertFalse(host.has("NPC_EVENT ALIFE_MELEE_ACCEPTED 2"), "Removing the target must stop further strikes");
+            assertHealthyALife(host);
+            finishActionServer(server);
+        }
+    }
+
+    @Test
+    void bundledALifeSettlesFirearmResultsReloadAndAimCleanup() throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = stationaryActionIngress(server);
+             var observer = actionObserver(server); var host = actionHost("alife-firearm")) {
+            observer.awaitAdmission(SESSION);
+            String id = bindHeldActor(server, host);
+            action(server, "equip loaded", "FIREARM_READY");
+            host.await("NPC_EVENT ALIFE_FIREARM_EQUIPMENT 0 true ", SESSION);
+            awaitServerOwnedTarget(server, host);
+            order(host, "resume", 1);
+
+            host.await("NPC_EVENT ALIFE_FIREARM_RESULT AIM 1 RESOLVED", SESSION);
+            observer.await("NPC_EVENT PLAYER_POSE_OBSERVED " + id + " AIM Enter", SESSION);
+            String shot = host.awaitEventLine("NPC_EVENT ALIFE_FIREARM_RESULT FIRE 2 ", SESSION);
+            assertTrue(shot.endsWith(" HIT") || shot.endsWith(" MISS"), shot);
+            observer.await("NPC_EVENT PLAYER_ATTACK_OBSERVED " + id, SESSION);
+            host.await("NPC_EVENT ALIFE_FIREARM_EQUIPMENT 0 false ", SESSION);
+            String[] spent = action(server, "inspect-firearm", "FIREARM_STATE").split(" ");
+            assertEquals("0", spent[0]);
+            assertEquals("false", spent[1]);
+            assertEquals(shot.endsWith(" HIT"), Double.parseDouble(spent[4]) < 10.0);
+            action(server, "remove-target", "ACTION_TARGET_REMOVED");
+            observer.await("NPC_EVENT PLAYER_POSE_OBSERVED " + id + " AIM Exit", SESSION);
+            order(host, "hold", 2);
+
+            restock(server, host);
+            awaitServerOwnedTarget(server, host);
+            order(host, "resume", 2);
+            host.awaitCount("NPC_EVENT ALIFE_FIREARM_RELOAD_PENDING ", 1, SESSION);
+            observer.await("NPC_EVENT PLAYER_POSE_OBSERVED " + id + " ACTION Enter", SESSION);
+            order(host, "hold", 3);
+            assertTrue(host.awaitEventLine("NPC_EVENT ALIFE_FIREARM_RESULT CANCEL_RELOAD ", SESSION)
+                    .endsWith(" CANCELLED"));
+            observer.await("NPC_EVENT PLAYER_POSE_OBSERVED " + id + " ACTION Exit", SESSION);
+            assertTrue(action(server, "inspect-firearm", "FIREARM_STATE").startsWith("0 false true "));
+
+            order(host, "resume", 3);
+            host.awaitCount("NPC_EVENT ALIFE_FIREARM_RELOAD_PENDING ", 2, SESSION);
+            String reload = host.awaitEventLine("NPC_EVENT ALIFE_FIREARM_RESULT RELOAD ", SESSION);
+            assertTrue(reload.endsWith(" RESOLVED"), reload);
+            host.await("NPC_EVENT ALIFE_FIREARM_EQUIPMENT 2 true ", SESSION);
+            observer.awaitCount("NPC_EVENT PLAYER_POSE_OBSERVED " + id + " ACTION Exit", 2, SESSION);
+            order(host, "hold", 4);
+            assertEquals(1, countEvents("alife-firearm", "NPC_EVENT ALIFE_FIREARM_RESULT RELOAD "));
+            assertEquals("false", action(server, "inspect-firearm", "FIREARM_STATE").split(" ")[2],
+                    "The server must remove the source magazine when the reload commits");
+
+            restock(server, host);
+            order(host, "resume", 4);
+            host.awaitCount("NPC_EVENT ALIFE_FIREARM_RELOAD_PENDING ", 3, SESSION);
+            assertHealthyALife(host);
+            host.abort();
+            server.await("NPC_COMPANION_ACTOR_RELEASED keyId=fixture-one", SESSION);
+            assertTrue(action(server, "inspect-firearm", "FIREARM_STATE").startsWith("0 false true "),
+                    "An abandoned reload must leave the source magazine and empty weapon intact");
+            finishActionServer(server);
+        }
+    }
+
+    private void prepareActionFixture() throws Exception {
+        alifeActionsFixture = true;
+        prepare();
+        org.junit.jupiter.api.Assumptions.assumeFalse(steam, "A-Life action fixtures use non-Steam RakNet");
+    }
+
+    @Test
+    void bundledALifeWaitsForOwnedWeaponEquipObservationBeforeAiming() throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = stationaryActionIngress(server);
+             var observer = actionObserver(server)) {
+            observer.awaitAdmission(SESSION);
+            ingress.withholdFirearm(true);
+            try (var host = actionHost("alife-equip")) {
+                String id = bindHeldActor(server, host);
+                String weaponId = action(server, "stash-firearm loaded", "FIREARM_READY").split(" ")[0];
+                String before = action(server, "inspect-equip", "EQUIP_STATE");
+                assertFalse(before.startsWith(weaponId + " "), "The fixture starts with the weapon in inventory");
+                awaitServerOwnedTarget(server, host);
+                order(host, "resume", 1);
+
+                host.await("NPC_EVENT ALIFE_FIREARM_RESULT EQUIP 1 RESOLVED", SESSION);
+                assertTrue(ingress.awaitWithheldEquipment(SESSION), "The host must receive fresh masked observations");
+                assertEquals(weaponId + " true true", action(server, "inspect-equip", "EQUIP_STATE"));
+                assertFalse(host.has("NPC_EVENT ALIFE_FIREARM_QUEUED AIM"));
+                assertFalse(host.has("NPC_EVENT ALIFE_FIREARM_QUEUED FIRE"));
+                assertFalse(host.has("NPC_EVENT ALIFE_FIREARM_QUEUED RELOAD"));
+                assertFalse(observer.has("NPC_EVENT PLAYER_ATTACK_OBSERVED " + id));
+
+                ingress.withholdFirearm(false);
+                host.await("NPC_EVENT ALIFE_FIREARM_RESULT AIM 2 RESOLVED", SESSION);
+                observer.await("NPC_EVENT PLAYER_POSE_OBSERVED " + id + " AIM Enter", SESSION);
+                observer.await("NPC_EVENT PLAYER_ATTACK_OBSERVED " + id, SESSION);
+                var trace = Files.readAllLines(run.resolve("alife-equip.log"));
+                int observation = trace.stream().filter(line -> line.contains("ALIFE_FIREARM_EQUIPMENT ")
+                        && line.endsWith(" weapon=" + weaponId)).findFirst().map(trace::indexOf).orElse(-1);
+                int aim = trace.stream().filter(line -> line.contains("ALIFE_FIREARM_QUEUED AIM 2"))
+                        .findFirst().map(trace::indexOf).orElse(-1);
+                assertTrue(observation >= 0 && aim > observation, "AIM must follow observation of the exact weapon ID");
+                assertEquals(1, countEvents("alife-equip", "NPC_EVENT ALIFE_FIREARM_RESULT EQUIP "));
+                assertHealthyALife(host);
+            }
+            finishActionServer(server);
+        }
+    }
+
+    private Child actionServer(String name) throws Exception {
+        actionServerLog = name;
+        return server(name, firstKey, secondKey, "11423,6874,0", "11370,6874,0");
+    }
+
+    @Test
+    void bundledALifeObservesContainerContentsChangeAtTheSameIdentity() throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = stationaryActionIngress(server);
+             var host = actionHost("alife-nearby-world")) {
+            bindHeldActor(server, host);
+            String roomId = action(server, "world-stage", "WORLD_READY");
+            String original = awaitContainerStatus(host, "", null);
+            assertTrue(original.contains(" complete=true "), original);
+            String containerId = field(original, "id");
+            long before = Long.parseLong(field(original, "revision"));
+            if (!roomId.equals("-1")) {
+                assertEquals(roomId, field(original, "room"));
+                assertTrue(host.has("NPC_EVENT ALIFE_WORLD_ROOM id=" + roomId + " revision="));
+            }
+
+            String item = action(server, "world-add", "WORLD_ITEM_ADDED") + ":Base.Bandage";
+            String populated = awaitContainerStatus(host, item, null);
+            assertEquals(containerId, field(populated, "id"));
+            long added = Long.parseLong(field(populated, "revision"));
+            assertTrue(added > before, "Adding the item must advance the container revision");
+            String unchanged = awaitContainerStatus(host, item, field(populated, "sample"));
+            assertEquals(field(populated, "revision"), field(unchanged, "revision"),
+                    "Reading an unchanged container must preserve its revision");
+
+            action(server, "world-remove", "WORLD_ITEM_REMOVED");
+            String emptied = awaitContainerStatus(host, "", null);
+            assertEquals(containerId, field(emptied, "id"));
+            assertTrue(Long.parseLong(field(emptied, "revision")) > added,
+                    "Returning to the original contents must still advance the revision");
+            assertHealthyALife(host);
+            finishActionServer(server);
+        }
+    }
+
+    @Test
+    void bundledALifeWalksToAContainerAndUsesTheScavengedBandage() throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = awaitIngress(server);
+             var host = actionHost("alife-scavenge")) {
+            bindHeldActor(server, host);
+            action(server, "world-stage-scavenge", "WORLD_READY");
+            action(server, "world-add", "WORLD_ITEM_ADDED");
+            action(server, "scavenge-wound", "SCAVENGE_WOUNDED");
+            Path trace = run.resolve("alife-scavenge.log");
+            long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+            while (!hasObservedWound(trace) && System.nanoTime() < deadline) Thread.sleep(100);
+            assertTrue(hasObservedWound(trace), "The host must observe the wound before the scavenging run");
+            assertEquals("3 false false", action(server, "scavenge-state", "SCAVENGE_STATE"));
+            order(host, "resume", 1);
+            host.await("NPC_EVENT ALIFE_CONTAINER_RESULT TAKE 1 APPLIED", SESSION);
+            host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT BANDAGE 1 COMPLETED", SESSION);
+            String[] state = action(server, "scavenge-state", "SCAVENGE_STATE").split(" ");
+            assertEquals("true", state[1], "The native wound must be bandaged");
+            assertEquals("true", state[2], "The source must no longer contain the original item");
+            assertEquals(1, countEvents("alife-scavenge", "NPC_EVENT ALIFE_CONTAINER_RESULT TAKE "));
+            assertHealthyALife(host);
+            finishActionServer(server);
+        }
+    }
+
+    private String awaitContainerStatus(Child host, String items, String previousSample) throws Exception {
+        return awaitContainerStatus(host, line -> line.endsWith(" items=" + items)
+                && !field(line, "sample").equals(previousSample));
+    }
+
+    @Test
+    void bundledALifeScavengesAndDrinksWater() throws Exception {
+        verifyScavengedSupply(true);
+    }
+
+    @Test
+    void bundledALifeScavengesAndEatsFood() throws Exception {
+        verifyScavengedSupply(false);
+    }
+
+    private void verifyScavengedSupply(boolean water) throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = awaitIngress(server);
+             var host = actionHost("alife-scavenge-supply")) {
+            bindHeldActor(server, host);
+            action(server, "world-stage-scavenge", "WORLD_READY");
+            action(server, water ? "scavenge-stock water" : "scavenge-stock food", "SCAVENGE_STOCKED");
+            if (!water) action(server, "scavenge-owned-water", "SCAVENGE_STOCKED");
+            action(server, "advance 7", "CLOCK_ADVANCED");
+            if (!water) {
+                host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT DRINK 1 COMPLETED", SESSION);
+                action(server, "advance 5", "CLOCK_ADVANCED");
+            }
+            String wish = water ? "drink" : "food";
+            awaitScavengeWish(host, wish);
+            assertEquals(water ? "1 0 0.75" : "1 0 -1", action(server, "scavenge-supply-state", "SCAVENGE_SUPPLY"));
+            order(host, "resume", 1);
+            host.await("NPC_EVENT ALIFE_CONTAINER_RESULT TAKE 1 APPLIED", SESSION);
+            host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT " + (water ? "DRINK 1" : "EAT 2") + " COMPLETED", SESSION);
+            assertEquals(water ? "0 1 0.5" : "0 0 -1", action(server, "scavenge-supply-state", "SCAVENGE_SUPPLY"));
+            assertEquals(1, countEvents("alife-scavenge-supply", "NPC_EVENT ALIFE_CONTAINER_RESULT TAKE "));
+            assertHealthyALife(host);
+            finishActionServer(server);
+        }
+    }
+
+    private void awaitScavengeWish(Child host, String wish) throws Exception {
+        String marker = "NPC_EVENT ALIFE_CONTROL_STATUS ";
+        long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+        while (System.nanoTime() < deadline) {
+            int before = Math.toIntExact(countEvents("alife-scavenge-supply", marker));
+            host.command("status");
+            host.awaitCount(marker, before + 1, SESSION);
+            if (host.awaitEventLine(marker, SESSION).endsWith(" need=" + wish)) return;
+            Thread.sleep(100);
+        }
+        fail("A-Life did not observe the " + wish + " need");
+    }
+
+    private String awaitContainerStatus(Child host, java.util.function.Predicate<String> expected) throws Exception {
+        String marker = "NPC_EVENT ALIFE_WORLD_CONTAINER type=npc_observation_fixture ";
+        String viewMarker = "NPC_EVENT ALIFE_WORLD_VIEW ";
+        Path trace = run.resolve("alife-nearby-world.log");
+        long deadline = System.nanoTime() + SESSION.toNanos();
+        while (System.nanoTime() < deadline) {
+            var previous = Files.readAllLines(trace);
+            int count = Math.toIntExact(previous.stream().filter(line -> line.contains(viewMarker)).count());
+            host.command("status");
+            host.awaitCount(viewMarker, count + 1, SESSION);
+            var current = Files.readAllLines(trace);
+            for (String line : current.subList(previous.size(), current.size())) {
+                if (line.startsWith(marker) && expected.test(line)) return line;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("A-Life did not report the expected fixture container state");
+    }
+
+    @Test
+    void bundledALifeRejectsStaleContainerTransfersAndReplaysWithoutDuplicatingItems() throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = stationaryActionIngress(server);
+             var host = actionHost("alife-container-actions")) {
+            bindHeldActor(server, host);
+            action(server, "world-stage-unopened", "WORLD_READY");
+            String closed = awaitContainerStatus(host, line -> line.contains(" complete=false "));
+            String id = field(closed, "id");
+            host.command("container open " + id + " " + field(closed, "revision"));
+            String opened = host.awaitEventLine("NPC_EVENT ALIFE_CONTAINER_RESULT OPEN 1 APPLIED revision=", SESSION);
+            assertTrue(Long.parseLong(field(opened, "revision")) > Long.parseLong(field(closed, "revision")));
+            server.await("NPC_FIXTURE_WORLD_LOOT_FILLED ", SESSION);
+            host.command("container retry");
+            host.awaitCount(opened, 2, SESSION);
+            assertEquals(1, countEvents(actionServerLog, "NPC_FIXTURE_WORLD_LOOT_FILLED "));
+            awaitContainerStatus(host, line -> line.contains(" complete=true ")
+                    && line.contains(":Base.Pencil")
+                    && field(line, "revision").equals(field(opened, "revision")));
+
+            String itemId = action(server, "world-add", "WORLD_ITEM_ADDED");
+            String advertised = awaitContainerStatus(host, line -> line.contains(itemId + ":Base.Bandage"));
+            String staleRevision = field(advertised, "revision");
+            String otherId = action(server, "world-add-other", "WORLD_OTHER_ADDED");
+            host.command("container take " + id + " " + staleRevision + " " + itemId);
+            String stale = host.awaitEventLine("NPC_EVENT ALIFE_CONTAINER_RESULT TAKE 2 STALE revision=", SESSION);
+            assertTrue(Long.parseLong(field(stale, "revision")) > Long.parseLong(staleRevision));
+            assertEquals("1 0", action(server, "world-transfer-state", "WORLD_TRANSFER_STATE"));
+
+            String refreshed = awaitContainerStatus(host, line -> line.contains(otherId + ":Base.RippedSheets")
+                    && field(line, "revision").equals(field(stale, "revision")));
+            assertEquals(id, field(refreshed, "id"));
+            host.command("container take " + id + " " + field(refreshed, "revision") + " " + itemId);
+            String applied = host.awaitEventLine("NPC_EVENT ALIFE_CONTAINER_RESULT TAKE 3 APPLIED revision=", SESSION);
+            assertEquals("0 1", action(server, "world-transfer-state", "WORLD_TRANSFER_STATE"));
+
+            host.command("container retry");
+            host.awaitCount(applied, 2, SESSION);
+            assertEquals("0 1", action(server, "world-transfer-state", "WORLD_TRANSFER_STATE"));
+            awaitContainerStatus(host, line -> line.contains(otherId + ":Base.RippedSheets")
+                    && !line.contains(itemId + ":Base.Bandage")
+                    && field(line, "revision").equals(field(applied, "revision")));
+            assertHealthyALife(host);
+            finishActionServer(server);
+        }
+    }
+
+    private static String field(String line, String name) {
+        String prefix = name + "=";
+        for (String token : line.split(" ")) {
+            if (token.startsWith(prefix)) return token.substring(prefix.length());
+        }
+        throw new AssertionError("Missing " + name + " in " + line);
+    }
+
+    private Child actionHost(String name) throws Exception {
+        return bot(name, firstKey, "engine", 180, LOOPBACK, "alife");
+    }
+
+    private CompanionTestIngress stationaryActionIngress(Child server) throws Exception {
+        var ingress = awaitIngress(server);
+        ingress.blockMovement(true);
+        return ingress;
+    }
+
+    private void awaitServerOwnedTarget(Child server, Child host) throws Exception {
+        String target = action(server, "target", "ACTION_TARGET").split(" ")[0];
+        assertTrue(host.awaitEventLine("NPC_EVENT ALIFE_CONTACT z:" + target + ":", SESSION)
+                .endsWith(" SERVER_ZOMBIE"));
+    }
+
+    private void restock(Child server, Child host) throws Exception {
+        String magazine = action(server, "restock", "FIREARM_RESTOCK");
+        host.await("NPC_EVENT ALIFE_FIREARM_EQUIPMENT 0 false " + magazine, SESSION);
+    }
+
+    private Child actionObserver(Child server) throws Exception {
+        server.command("adduser fixtureobserver " + password);
+        server.await("User fixtureobserver created", SESSION);
+        // Relevant to companion packets while the east-side targets are beyond the zombie ownership radius.
+        return ordinaryBot("action-observer", "join", 180);
+    }
+
+    private String bindHeldActor(Child server, Child host) throws Exception {
+        String[] actor = host.awaitEventLine(ACTOR_ADMITTED, SESSION).split(" ");
+        host.await("NPC_EVENT ALIFE_CONTROL_READY ", SESSION);
+        order(host, "hold", 1);
+        host.await("NPC_EVENT ALIFE_STATE idle hold_position", SESSION);
+        assertEquals(actor[2], action(server, "bind " + actor[2] + " " + actor[4] + " " + actor[5] + " " + actor[6],
+                "ACTION_ACTOR"));
+        return actor[2];
+    }
+
+    private static void order(Child host, String order, int occurrence) throws Exception {
+        String generation = host.awaitEventLine("NPC_EVENT ALIFE_CONTROL_READY ", SESSION)
+                .substring("NPC_EVENT ALIFE_CONTROL_READY ".length());
+        host.command(order);
+        host.awaitCount("NPC_EVENT ALIFE_CONTROL_APPLIED " + generation + " " + order, occurrence, SESSION);
+    }
+
+    private String action(Child server, String command, String event) throws Exception {
+        String marker = "NPC_FIXTURE_" + event + " ";
+        long previous = countEvents(actionServerLog, marker);
+        Path trigger = serverMods.resolve("fixture/42/alife-actions.txt");
+        Files.writeString(trigger, command + "\n");
+        try {
+            server.command("reloadlua NpcCompanionActions.lua");
+            server.awaitCount(marker, Math.toIntExact(previous + 1), SESSION);
+            return server.awaitEventLine(marker, SESSION).substring(marker.length());
+        } finally {
+            Files.writeString(trigger, "");
+        }
+    }
+
+    private long countEvents(String child, String marker) throws IOException {
+        try (var lines = Files.lines(run.resolve(child + ".log"))) {
+            return lines.filter(line -> line.contains(marker)).count();
+        }
+    }
+
+    private static double need(String fields, int index) { return Double.parseDouble(fields.split(" ")[index]); }
+
+    private static void assertHealthyALife(Child host) throws IOException {
+        assertFalse(host.has("ALIFE_LUA_PROTECTED_ERROR"));
+        assertFalse(host.has("KahluaThread.luaMainloop> Exception thrown"));
+    }
+
+    private static void finishActionServer(Child server) throws Exception {
+        server.command("quit");
+        assertEquals(0, server.exit(SESSION));
+    }
+
     private static boolean hasObservedWound(Path log) throws IOException {
         return Files.readAllLines(log).stream().filter(line -> line.startsWith("NPC_EVENT ALIFE_VITALS "))
                 .map(line -> line.split(" ")).anyMatch(parts -> Double.parseDouble(parts[3]) > 0);
@@ -972,7 +1444,7 @@ class CompanionServerIT {
     }
 
     private Child server(String name, ApiKey primary, ApiKey secondary, String companionSpawn, String ordinarySpawn) throws Exception {
-        var cache = Files.createDirectories(run.resolve((cycleFixture && name.equals("restored-server") ? "cycle-server" : name) + "-cache"));
+        var cache = Files.createDirectories(run.resolve(((cycleFixture || alifeActionsFixture) && name.equals("restored-server") ? "cycle-server" : name) + "-cache"));
         var settings = Files.createDirectories(cache.resolve("Server"));
         serverMods = cache.resolve("mods");
         VanillaServerIT.stageMod(serverMods, "0.25");
@@ -993,7 +1465,14 @@ class CompanionServerIT {
         if (cycleFixture) installCycleMod(serverLua);
         if (threatFixture) installThreatMod(serverLua);
         if (routeDoorFixture) installRouteDoorMod(serverLua);
-        if (threatFixture || gaitFixture || orderFixture) {
+        if (alifeActionsFixture) {
+            try (var source = getClass().getResourceAsStream("/companion/NpcCompanionActions.lua")) {
+                assertNotNull(source, "Missing A-Life server fixture Lua");
+                Files.copy(source, serverLua.resolve("NpcCompanionActions.lua"),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+        if (threatFixture || gaitFixture || orderFixture || alifeActionsFixture) {
             Files.writeString(settings.resolve("npc-bridge-fixture_SandboxVars.lua"),
                     "SandboxVars = {VERSION = 6, Zombies = 4, ZombieConfig = {PopulationMultiplier = 0, "
                             + "PopulationStartMultiplier = 0, PopulationPeakMultiplier = 0}}\n");
@@ -1294,7 +1773,7 @@ class CompanionServerIT {
                 "NPC_PORT", Integer.toString(bridgePort), "NPC_HOLD_SECONDS", Integer.toString(hold),
                 "NPC_COMPANION_API_KEY", credential(key), "NPC_CACHE_DIR", run.resolve("companion-content-cache").toString(),
                 "NPC_COMPANION_BEHAVIOR", behavior));
-        if (orderFixture) environment.put("NPC_ALIFE_CONSOLE", "true");
+        if (orderFixture || alifeActionsFixture) environment.put("NPC_ALIFE_CONSOLE", "true");
         return child(name, command, environment);
     }
 

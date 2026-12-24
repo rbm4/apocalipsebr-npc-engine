@@ -97,6 +97,19 @@ final class ALifeSelfCare {
         return queued != null;
     }
 
+    boolean observedAfter(long timestamp) {
+        return hasView && viewSentAt - timestamp > 0;
+    }
+
+    SelfCareWire.Kind scavengeNeed(String wish, long now) {
+        if (!hasFreshView(now)) return null;
+        if ((view.bleedingParts() & BLEEDING_MASK) != 0
+                && firstItem(SelfCareWire.Kind.BANDAGE) == null) return SelfCareWire.Kind.BANDAGE;
+        var kind = kindFor(wish);
+        return (kind == SelfCareWire.Kind.DRINK || kind == SelfCareWire.Kind.EAT) && firstItem(kind) == null
+                ? kind : null;
+    }
+
     SelfCareWire.Request dispatch(long now) {
         if (inFlight != null) return null;
         SelfCareWire.Request request = queued;

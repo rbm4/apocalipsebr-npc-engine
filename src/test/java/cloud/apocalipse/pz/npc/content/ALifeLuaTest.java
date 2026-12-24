@@ -421,6 +421,151 @@ class ALifeLuaTest {
                 """, "headless-firearm-ledger-test"));
     }
 
+    @Test void scavengingReplansAfterAStaleTakeAndCancelsAnInterruptedRoute() throws Exception {
+        var lua = runtime();
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/Scavenging"
+                local sends, action, reply, cancelled = {}, nil, nil, false
+                local actor = {x=100.5,y=100.5,z=0}
+                local planner = create({
+                    request=function(intent)
+                        sends[#sends+1] = intent
+                        return tostring(#sends)
+                    end,
+                    result=function() return reply end,
+                    cancelRequest=function() end,
+                    routeBusy=function() return false end,
+                    route=function(goal)
+                        action = {status="running",goal=goal}
+                        return action
+                    end,
+                    cancelRoute=function() cancelled = true end,
+                })
+                local function box(id, revision, x, item)
+                    return {id=id,revision=revision,x=x,y=100,z=0,explored=true,contentsComplete=true,
+                        items=item and {{id=item,use="bandage"}} or {}}
+                end
+                local world = {sample="1", containers={box("1","7",103,"11")}}
+                assert(planner.tick(0,actor,world,"bandage") and #sends == 0)
+                assert(math.abs(math.floor(action.goal.x)-103) + math.abs(math.floor(action.goal.y)-100) == 1)
+                actor.x, actor.y = action.goal.x, action.goal.y
+                action.status = "complete"
+                assert(planner.tick(1000,actor,world,"bandage"))
+                assert(sends[1] == "take 1 7 11")
+                reply = {operation="1",status="stale",revision="8"}
+                assert(planner.tick(1100,actor,world,"bandage") and #sends == 1)
+                local changed = {sample="2", containers={box("1","8",103,nil),
+                    box("2","9",math.floor(actor.x),"21")}}
+                actor.y = 100.5
+                assert(planner.tick(1200,actor,changed,"bandage"))
+                assert(sends[2] == "take 2 9 21")
+                reply = {operation="2",status="rejected"}
+                assert(planner.tick(1300,actor,changed,"bandage"))
+                local distant = {sample="3",containers={box("3","10",108,"31")}}
+                assert(planner.tick(1400,actor,distant,"bandage") and action.status == "running")
+                assert(not planner.tick(1500,actor,distant,nil) and cancelled)
+                return true
+                """, "headless-scavenge-replan"));
+    }
+
+    @Test void scavengingMatchesTheNeedAndIgnoresAnEmptyBottle() throws Exception {
+        var lua = runtime();
+        assertEquals(true, lua.evaluate("""
+                local sent = {}
+                local planner = require("HeadlessNPC/Scavenging")({
+                    request=function(intent) sent[#sent + 1]=intent; return tostring(#sent) end,
+                    result=function() end,
+                    cancelRequest=function() end,
+                })
+                local actor = {x=100.5,y=100.5,z=0}
+                local view = {sample="1",containers={{id="1",revision="2",x=100,y=100,z=0,
+                    explored=true,contentsComplete=true,items={
+                        {id="3",type="Base.WaterBottle",use="none"},
+                        {id="4",type="Base.WaterBottle",use="drink"},
+                        {id="5",type="Base.CannedCornOpen",use="eat"},
+                    }}}}
+                assert(not planner.tick(0,actor,view,nil))
+                assert(planner.tick(1,actor,view,"drink") and sent[1] == "take 1 2 4")
+                local food = require("HeadlessNPC/Scavenging")({
+                    request=function(intent) sent[#sent + 1]=intent; return tostring(#sent) end,
+                    result=function() end,
+                    cancelRequest=function() end,
+                })
+                assert(food.tick(2,actor,view,"eat") and sent[2] == "take 1 2 5")
+                return true
+                """, "headless-scavenge-consumables"));
+    }
+
+    @Test void nearbyWorldObservationsReplaceContentsAndClearWithTheBodyView() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local brain = create("world-view", 100, 100, 0, {
+                    start=function() return false end,
+                    status=function() return "idle" end,
+                    cancel=function() return true end,
+                })
+                local sample = observed(100, 100, 0, 0.8)
+                local room = {id="9007199254740993", revision="8"}
+                local before = {rooms={room}, containers={{id="3",revision="9",items={}}}}
+                brain.tick(1000,sample,5,nil,nil,nil,nil,nil,before)
+                assert(brain.worldObserved().rooms[1].id == "9007199254740993")
+                assert(#brain.worldObserved().containers[1].items == 0)
+                local after = {rooms={room}, containers={{id="3",revision="10",items={{id="7",type="Base.Bandage"}}}}}
+                brain.tick(2000,sample,5,nil,nil,nil,nil,nil,after)
+                local container = brain.worldObserved().containers[1]
+                assert(container.id == "3" and container.revision == "10" and container.items[1].type == "Base.Bandage")
+                brain.tick(5000,nil,nil,nil,nil,nil,nil,nil,after)
+                assert(brain.worldObserved() == nil)
+                brain.close()
+                assert(#caught == 0, table.concat(caught," | "))
+                return true
+                """, "nearby-world-observation-test"));
+    }
+
+    @Test void ownedWeaponEquipWaitsForTheExactEquipmentObservation() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local sent, primary = {}, nil
+                local brain = create("equip-policy", 100, 100, 0, {
+                    start=function() return false end,
+                    status=function() return "idle" end,
+                    cancel=function() return true end,
+                    nativePrimaryHandWeapon=function() return primary end,
+                    submitFirearm=function(id, lease, kind, weapon)
+                        sent[#sent+1] = {id=id,lease=lease,kind=kind,weapon=weapon}
+                        return true
+                    end,
+                })
+                local function sample(candidate, confirmed)
+                    local s = observed(100, 100, 0, 0.8, {
+                        {id=9,identity="z:9:1",zombie=true,kind="SERVER_ZOMBIE",x=104,y=100,z=0}
+                    })
+                    s.generation, s.complete, s.direction = "equip-lease", true, 0
+                    s.asleep, s.onFloor = false, false
+                    s.equipWeaponId, s.firearmEquipmentConfirmed = candidate, confirmed
+                    return s
+                end
+                brain.tick(1000,sample(42,false),5)
+                assert(#sent == 1 and sent[1].kind == "equip" and sent[1].weapon == 42)
+                assert(brain.resolveFirearm(sent[1].id,sent[1].lease,"resolved","server_resolved"))
+                brain.tick(1200,sample(nil,false),5)
+                primary = {id=77, fullType="Base.Pistol", magazineType="Base.9mmClip",
+                    currentAmmo=0,maxAmmo=15,containsClip=true,roundChambered=true,hasChamber=true}
+                brain.tick(1400,sample(nil,true),5)
+                assert(#sent == 1, "An old or unrelated primary is not the equip confirmation")
+                primary.id = 42
+                brain.tick(1600,sample(nil,true),5)
+                assert(#sent == 2 and sent[2].kind == "aim" and sent[2].weapon == 42)
+                brain.close()
+                assert(#caught == 0, table.concat(caught," | "))
+                return true
+                """, "owned-equip-confirmation-test"));
+    }
+
     @Test void confirmedFirearmPolicyAimsThenFiresAfterFreshSamples() throws Exception {
         var lua = runtime();
         captureProtectedErrors(lua);
@@ -516,13 +661,26 @@ class ALifeLuaTest {
                 brain.tick(1000,first,5)
                 assert(#submissions == 1 and submissions[1].kind == "reload")
                 assert(submissions[1].targetId == nil and submissions[1].weaponId == 52)
+                brain.tick(2300,sampleAt(),5)
+                brain.tick(3300,sampleAt(),5)
+                assert(#submissions == 1)
+                assert(ProjectALife.ActionLedger.get(submissions[1].id).status == "running")
                 assert(brain.resolveFirearm(submissions[1].id,"lease-reload","resolved","server_resolved") == true)
 
                 weapon.containsClip = true
+                local reserve = magazine
                 magazine = nil
                 local second = sampleAt()
-                brain.tick(1100,second,5)
+                brain.tick(3400,second,5)
                 assert(#submissions == 1 and retreatTargets == 1)
+                magazine = reserve
+                brain.tick(3500,sampleAt(),5)
+                assert(#submissions == 2 and submissions[2].kind == "reload")
+                local withoutTarget = sampleAt()
+                withoutTarget.contacts = {}
+                brain.tick(3600,withoutTarget,5)
+                assert(ProjectALife.ActionLedger.get(submissions[2].id).status == "cancelled")
+                assert(brain.resolveFirearm(submissions[2].id,"lease-reload","resolved","late") == false)
                 brain.close()
                 assert(#caught == 0, table.concat(caught," | "))
                 return true

@@ -1,14 +1,19 @@
 package cloud.apocalipse.pz.npc.integration;
 
 import cloud.apocalipse.pz.companion.Wire;
+import cloud.apocalipse.pz.companion.ObservationWire;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.ServerSocket;
+import java.time.Duration;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
@@ -22,6 +27,8 @@ final class CompanionTestIngress implements AutoCloseable {
     private final Thread acceptor;
     private final AtomicBoolean interruptDownload = new AtomicBoolean();
     private final AtomicBoolean blockMovement = new AtomicBoolean();
+    private final AtomicBoolean withholdFirearm = new AtomicBoolean();
+    private final CountDownLatch withheldEquipmentSamples = new CountDownLatch(2);
 
     CompanionTestIngress(SSLContext tls, int upstreamPort) throws IOException {
         upstream = new InetSocketAddress("127.0.0.1", upstreamPort);
@@ -38,6 +45,12 @@ final class CompanionTestIngress implements AutoCloseable {
 
     /** Force the real server validator to reject locomotion, but allow stationary rotations. */
     void blockMovement(boolean blocked) { blockMovement.set(blocked); }
+
+    void withholdFirearm(boolean withheld) { withholdFirearm.set(withheld); }
+
+    boolean awaitWithheldEquipment(Duration timeout) throws InterruptedException {
+        return withheldEquipmentSamples.await(timeout.toMillis(), TimeUnit.MILLISECONDS);
+    }
 
     private void accept() {
         while (!listener.isClosed()) {
@@ -64,12 +77,33 @@ final class CompanionTestIngress implements AutoCloseable {
             backend.setSoTimeout(25_000);
             boolean interrupt = interruptDownload.getAndSet(false);
             Thread.ofPlatform().daemon().name("fixture-ingress-request").start(() -> forwardRequests(client, backend, interrupt));
-            backend.getInputStream().transferTo(client.getOutputStream());
+            if (withholdFirearm.get()) forwardObservations(backend, client);
+            else backend.getInputStream().transferTo(client.getOutputStream());
         } catch (IOException disconnected) {
             // Authentication rejection and peer shutdown are part of the fixture.
         } finally {
             peers.remove(raw);
             peers.remove(backend);
+        }
+    }
+
+    private void forwardObservations(Socket backend, SSLSocket client) throws IOException {
+        var input = new DataInputStream(backend.getInputStream());
+        var output = new DataOutputStream(client.getOutputStream());
+        while (true) {
+            var frame = Wire.readHeader(input);
+            var payload = Wire.payload(input, frame);
+            if (withholdFirearm.get() && frame.kind() == Wire.Kind.OBSERVE_RESULT) {
+                var view = ObservationWire.Exchange.read(payload);
+                var visible = new ObservationWire.Exchange(view.zombies(), view.snapshot(), view.needs(),
+                        view.selfCare(), view.meleeEquipment(), null, view.equipCandidate(), view.nearbyWorld());
+                var bytes = new ByteArrayOutputStream();
+                visible.write(new DataOutputStream(bytes));
+                Wire.send(output, frame.kind(), frame.generation(), frame.request(), bytes.toByteArray());
+                if (view.firearmEquipment() != null) withheldEquipmentSamples.countDown();
+            } else {
+                Wire.send(output, frame.kind(), frame.generation(), frame.request(), payload.readAllBytes());
+            }
         }
     }
 

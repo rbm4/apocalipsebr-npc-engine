@@ -118,6 +118,8 @@ Set `NPC_COMPANION_BEHAVIOR=alife` in companion `engine` mode to select the Lua 
 
 Start `engine` directly with `NPC_ALIFE_CONSOLE=true` to send orders over its standard input. Wait for `ALIFE_CONTROL_READY`, then enter one command per line.
 
+Headless A-Life can request melee against a visible native-server-authority zombie on the same floor within one tile. Observation version 7 supplies the equipped melee weapon ID and actor instance when the server confirms them; update both peers together. The engine allows one request in flight, rate limits attempts, and falls back to threat retreat when melee is unavailable or rejected. It does not predict damage. Non-native-authority zombie targets remain gated. Live-server combat acceptance has not been run.
+
 | Command | Effect |
 | --- | --- |
 | `hold` | Cancels the current route and holds position. A-Life can still retreat from immediate danger. |

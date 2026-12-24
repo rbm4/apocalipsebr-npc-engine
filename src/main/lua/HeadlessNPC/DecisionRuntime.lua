@@ -8,8 +8,8 @@ local Watchdog = ProjectALife.Watchdog
 local Ledger = ProjectALife.ActionLedger
 local Profiles = ProjectALife.BehaviorProfiles
 
--- The isolated player host can roam and retreat. Combat, scavenging and group
--- doctrines require authority ports that this runtime has not installed.
+-- The isolated host can roam, retreat and request nearby server-owned melee.
+-- Other combat, scavenging and group doctrines require additional authority ports.
 local roamOverlays = {}
 for id, enabled in pairs(Profiles.get("patrol").overlays) do roamOverlays[id] = enabled end
 roamOverlays.patrolAnchor = nil
@@ -38,6 +38,20 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         getX = function() return observation.x end,
         getY = function() return observation.y end,
         getZ = function() return observation.z end,
+        getPrimaryHandItem = function()
+            if currentObservation == nil or currentObservation.firearmEquipmentConfirmed ~= true
+                or callbacks.nativePrimaryHandWeapon == nil then return nil end
+            local item = callbacks.nativePrimaryHandWeapon()
+            if item == nil then return nil end
+            return {
+                getID = function() return item.id end,
+                getFullType = function() return item.fullType end,
+                getCurrentAmmoCount = function() return item.currentAmmo end,
+                getMaxAmmo = function() return item.maxAmmo end,
+                isRoundChambered = function() return item.roundChambered end,
+                haveChamber = function() return item.hasChamber end,
+            }
+        end,
         getForwardDirection = function()
             local direction = currentObservation and currentObservation.direction
             if direction == nil then return {getX = function() return 0 end, getY = function() return 0 end} end
@@ -258,7 +272,19 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             refreshFollow(sample)
             local selfCareSafe = sample.complete and threat == nil
             local selfCareActive = tickSelfCare(needWish, selfCareSafe)
-            local skipDecisionTick = selfCareActive and selfCareSafe
+            local meleeActive = false
+            if not selfCareActive and sample.meleeEquipped and callbacks.melee ~= nil then
+                local target, nearest = nil, 1
+                for _, seen in ipairs(sample.contacts) do
+                    if seen.zombie and seen.kind == "SERVER_ZOMBIE" and seen.z == sample.z then
+                        local dx, dy = seen.x - sample.x, seen.y - sample.y
+                        local distance = dx * dx + dy * dy
+                        if distance <= nearest then target, nearest = seen.identity, distance end
+                    end
+                end
+                if target ~= nil then meleeActive = callbacks.melee(target) == true end
+            end
+            local skipDecisionTick = meleeActive or (selfCareActive and selfCareSafe)
             if not skipDecisionTick then
                 if not sample.complete and threat == nil and followName == nil then return nil end
                 Decisions.tick(1)

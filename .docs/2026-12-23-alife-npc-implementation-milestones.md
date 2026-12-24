@@ -90,6 +90,37 @@ Implement one milestone at a time. Close each milestone with its acceptance evid
 
 **Scope.** Add validated aiming, firearm attacks, ammunition and reload actions. Feed server results into the Lua ledger, including misses and an empty weapon. Connect gun discipline, cover and tactical movement where the required geometry and action ports are available.
 
+**Integration contract.** Keep the Lua shell as the adapter for upstream
+A-Life call sites. Route the native operations they need through Java to the
+current headless session's `IsoPlayer`, on its owner thread. Do not substitute
+the upstream zombie body or expose a raw mutable Java object to Lua. The
+dedicated server owns the authoritative `IsoPlayer`, validates and commits
+actions, and persists inventory through the existing player mutation path.
+
+**Implementation order.**
+
+1. Verify which equipped-item and inventory fields vanilla actually syncs to
+   the headless `IsoPlayer`. Fill only missing fields through the companion
+   contract. Key observations by lease generation and native item identity;
+   invalidate the client view on lease change or expiry.
+2. Route the supported upstream equipped-item, inventory, and weapon reads
+   through the shell's Java bindings. Read the synchronized native state;
+   distinguish stale or unavailable state from a confirmed empty weapon or
+   absent reload source. Do not use upstream shell `modData` as an ammo store.
+3. Route action intents through `ALifeActionLedger` and the session owner.
+   Match results to lease and operation identity, distinguish queued,
+   rejected, and resolved, and arbitrate with movement, melee, and self-care.
+   On timeout, reconcile authoritative state before retrying. Ignore late
+   results for retired operations.
+4. Verify the stock weapon's native timed reload and fire paths against the
+   original archive. Validate the lease, actor, equipped item, and reload
+   source before committing on the server. Reconcile both weapon and reserve
+   state on the client; Lua does not spend ammunition.
+5. Enable the upstream gun policy only for supported contexts. Reuse retreat
+   when the weapon is unusable. Verify which upstream positioning calls can
+   use the headless client's loaded geometry and movement APIs; keep cover
+   disabled until the server-valid route and observer presentation are verified.
+
 **Done when.** A companion aims, fires, reloads and responds to ammunition loss or obstruction. Each accepted shot resolves once, ammunition and presentation agree with the server, and A-Life can withdraw when the weapon is unusable.
 
 ## 10. Scavenging and exploration

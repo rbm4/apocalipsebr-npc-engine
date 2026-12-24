@@ -95,6 +95,41 @@ class ALifeLuaTest {
                 """, "self-care-decision-preemption-test"));
     }
 
+    @Test void meleeSelectsOnlyNearbySameFloorServerZombieAndFallsBackToRetreat() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local selected, calls, starts, accept = nil, 0, 0, true
+                local brain = create("melee-bot", 100, 100, 0, {
+                    melee = function(identity) selected = identity; calls = calls + 1; return accept end,
+                    start = function() starts = starts + 1; return true end,
+                    status = function() return "idle" end,
+                    cancel = function() return true end,
+                })
+                local function contact(id, kind, x, z)
+                    return {id=id, identity="z:"..id, zombie=true, kind=kind, x=x, y=100, z=z}
+                end
+                local sample = observed(100,100,0,0.8,{
+                    contact(1,"CLIENT_ZOMBIE",100.1,0),
+                    contact(2,"SERVER_ZOMBIE",100.1,1),
+                    contact(3,"SERVER_ZOMBIE",102,0),
+                    contact(4,"SERVER_ZOMBIE",100.8,0)
+                })
+                sample.meleeEquipped = true
+                brain.tick(1000, nil, nil)
+                assert(calls == 0)
+                brain.tick(1100, sample, 5)
+                assert(calls == 1 and selected == "z:4" and starts == 0)
+                accept = false
+                local state = brain.tick(1200, sample, 5)
+                assert(calls == 2 and state ~= nil and state.kind == "retreat" and starts == 1)
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "headless-melee-selection-test"));
+    }
+
     @Test void observedThreatInterruptsPatrolAndUsesUpstreamRetreat() throws Exception {
         var lua = runtime();
         captureProtectedErrors(lua);

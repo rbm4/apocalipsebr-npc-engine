@@ -5,6 +5,7 @@ import cloud.apocalipse.pz.companion.ModWire;
 import cloud.apocalipse.pz.companion.ObservationWire;
 import cloud.apocalipse.pz.companion.ActionWire;
 import cloud.apocalipse.pz.companion.SelfCareWire;
+import cloud.apocalipse.pz.companion.MeleeWire;
 import se.krka.kahlua.vm.JavaFunction;
 import cloud.apocalipse.pz.companion.ZombieWire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.CompanionBehavior;
@@ -169,7 +170,8 @@ public final class CompanionWorldSession implements AutoCloseable {
             throw new IOException("Companion observation belongs to another actor lease");
         }
         applyZombies(result.zombies(), sentAt);
-        alifeBrain.observe(result.snapshot(), result.needs(), result.selfCare(), Long.toString(generation), sentAt);
+        alifeBrain.observe(result.snapshot(), result.needs(), result.selfCare(), result.meleeEquipment(),
+                result.firearmEquipment(), Long.toString(generation), sentAt);
     }
 
     private Wire.MovementRequest movementSample(PlayerPacket update) {
@@ -201,6 +203,17 @@ public final class CompanionWorldSession implements AutoCloseable {
 
     /** Returns whether a self-care request is ready for transport. */
     public boolean hasQueuedSelfCare() { return alifeBrain != null && alifeBrain.hasQueuedSelfCare(); }
+
+    public boolean hasQueuedMelee() { return alifeBrain != null && alifeBrain.hasQueuedMelee(); }
+
+    public MeleeWire.Request dispatchMelee() {
+        return alifeBrain == null ? null : alifeBrain.dispatchMelee();
+    }
+
+    public void confirmMelee(MeleeWire.Request request, boolean accepted) throws IOException {
+        if (alifeBrain == null) throw new IOException("Unexpected companion melee result");
+        alifeBrain.confirmMelee(request, accepted);
+    }
 
     /** Dispatches a self-care request on the native owner thread. */
     public SelfCareWire.Request dispatchSelfCare() {

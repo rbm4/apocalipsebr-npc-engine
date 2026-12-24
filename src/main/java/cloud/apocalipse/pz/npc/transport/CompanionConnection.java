@@ -249,6 +249,7 @@ public final class CompanionConnection {
                     || response == OBSERVE_RESULT && frame.size() > ObservationWire.RESULT_BYTES
                     || response == ACTOR_ACTION_RESULT && frame.size() > ActionWire.RESULT_BYTES
                     || response == ACTOR_SELF_CARE_RESULT && frame.size() > SelfCareWire.RESULT_BYTES
+                    || response == ACTOR_MELEE_RESULT && frame.size() != 1
                     || response == MOD_RESULT && frame.size() > ModWire.MAX_RESULT_BYTES) {
                 throw new IOException("Invalid companion response to " + command);
             }
@@ -365,6 +366,21 @@ public final class CompanionConnection {
                         SelfCareWire.Result result = exchangeSelfCare(input, output, generation, care);
                         awaitContent(() -> { world.confirmSelfCare(care, result); return null; }, input, output,
                                 generation, ownerDeadline);
+                        bytes.reset();
+                    }
+                }
+                if (world.hasQueuedMelee()) {
+                    long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
+                    var melee = awaitContent(world::dispatchMelee, input, output, generation, ownerDeadline);
+                    if (melee != null) {
+                        melee.write(new DataOutputStream(bytes));
+                        var reply = contentExchange(input, output, generation, ACTOR_MELEE,
+                                ACTOR_MELEE_RESULT, bytes.toByteArray());
+                        int accepted = reply.readUnsignedByte();
+                        Wire.requireEnd(reply);
+                        if (accepted > 1) throw new IOException("Invalid companion melee result");
+                        awaitContent(() -> { world.confirmMelee(melee, accepted == 1); return null; },
+                                input, output, generation, ownerDeadline);
                         bytes.reset();
                     }
                 }

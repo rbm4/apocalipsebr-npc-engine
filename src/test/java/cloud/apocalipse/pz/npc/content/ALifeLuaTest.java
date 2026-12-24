@@ -63,6 +63,38 @@ class ALifeLuaTest {
                 """, "read-only-needs-wish-test"));
     }
 
+    @Test void safeSelfCarePreemptsDecisionsButThreatStillRunsThem() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local starts, careCalls = 0, 0
+                local brain = create("care-bot", 100, 100, 0, {
+                    start = function() starts=starts+1; return true end,
+                    status = function() return "idle" end,
+                    cancel = function() return true end,
+                    selfCare = function(wish, safe)
+                        careCalls=careCalls+1
+                        if wish == nil then assert(not safe); return false end
+                        assert(wish == "drink")
+                        if careCalls == 2 then assert(safe) else assert(not safe) end
+                        return true
+                    end,
+                })
+                local needs = {hunger=10,thirst=60,fatigue=10,stress=0}
+                assert(brain.tick(500,nil,nil) == nil and careCalls == 1)
+                assert(brain.tick(1000,observed(100,100,0,0.8),5,2.2,6,0,9,needs) == nil)
+                assert(starts == 0)
+                local zombie = {identity="z:42:10",id=42,zombie=true,x=101,y=100,z=0}
+                local state = brain.tick(1100,observed(100,100,0,0.8,{zombie}),5,2.2,6,0,9,needs)
+                assert(state ~= nil and state.kind == "retreat" and starts == 1)
+                assert(careCalls == 3)
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "self-care-decision-preemption-test"));
+    }
+
     @Test void observedThreatInterruptsPatrolAndUsesUpstreamRetreat() throws Exception {
         var lua = runtime();
         captureProtectedErrors(lua);

@@ -2,6 +2,7 @@ package cloud.apocalipse.pz.npc.session;
 
 import cloud.apocalipse.pz.companion.ObservationWire;
 import cloud.apocalipse.pz.companion.ActionWire;
+import cloud.apocalipse.pz.companion.SelfCareWire;
 import cloud.apocalipse.pz.companion.Wire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.PathTarget;
 import cloud.apocalipse.pz.npc.content.ALifeLua;
@@ -20,6 +21,7 @@ final class ALifeBrain implements AutoCloseable {
     private final WalkingSession walking;
     private final ALifeLua lua;
     private final KahluaTable runtime;
+    private final ALifeSelfCare selfCare;
     private final long started = System.nanoTime();
     private final int floor;
     private boolean routeActive;
@@ -32,6 +34,7 @@ final class ALifeBrain implements AutoCloseable {
     private KahluaTable observation;
     private long observationSentAt;
     private final ALifeNeedsCache needs = new ALifeNeedsCache();
+    private boolean careMovementConfirmed;
     private boolean hasObservationTimestamp;
     private String contactIdentity;
     private String routeStatus = "idle";
@@ -43,6 +46,7 @@ final class ALifeBrain implements AutoCloseable {
     ALifeBrain(WalkingSession walking) throws IOException {
         this.walking = walking;
         var actor = walking.actor();
+        selfCare = new ALifeSelfCare(actor.getOnlineID());
         floor = actor.getZi();
         lua = new ALifeLua(Path.of("stdlib.lua"));
         var callbacks = lua.table();
@@ -57,6 +61,13 @@ final class ALifeBrain implements AutoCloseable {
         callbacks.rawset("cancel", (JavaFunction) (frame, count) -> {
             cancel();
             return frame.push(true);
+        });
+        callbacks.rawset("selfCare", (JavaFunction) (frame, count) -> {
+            Object wishValue = count == 2 ? frame.get(0) : null;
+            String wish = wishValue instanceof String value ? value : null;
+            boolean safe = count == 2 && Boolean.TRUE.equals(frame.get(1))
+                    && !walking.moving() && !routeActive && activeDoor == null && careMovementConfirmed;
+            return frame.push(selfCare.tick(wish, safe, System.nanoTime()));
         });
         callbacks.rawset("retreatTarget", (JavaFunction) (frame, count) -> frame.push(
                 count == 4 && frame.get(0) instanceof Double x && frame.get(1) instanceof Double y
@@ -188,6 +199,7 @@ final class ALifeBrain implements AutoCloseable {
     }
 
     private void cancel() {
+        selfCare.tick(null, false, System.nanoTime());
         cancelDoor();
         if (routeActive || walking.moving()) {
             walking.cancel();
@@ -226,8 +238,16 @@ final class ALifeBrain implements AutoCloseable {
         LoginSession.event(resumed ? "ALIFE_DOOR_COMPLETED" : "ALIFE_DOOR_FAILED", Long.toString(request.operation()));
     }
 
+    boolean hasQueuedSelfCare() { return selfCare.hasQueued(); }
+
+    SelfCareWire.Request dispatchSelfCare() { return selfCare.dispatch(System.nanoTime()); }
+
+    void confirmSelfCare(SelfCareWire.Request request, SelfCareWire.Result result) throws IOException {
+        selfCare.confirm(request, result);
+    }
+
     void observe(ObservationWire.Snapshot snapshot, ObservationWire.Needs needsSnapshot,
-                 String generation, long sentAt) {
+                 SelfCareWire.View selfCareView, String generation, long sentAt) {
         long now = System.nanoTime();
         long age = now - sentAt;
         if (age < 0 || age >= ObservationWire.MAX_AGE_MS * 1_000_000L
@@ -238,6 +258,7 @@ final class ALifeBrain implements AutoCloseable {
         if (snapshot == null) return;
         if (!snapshot.alive()) {
             needs.clear();
+            selfCare.invalidate(sentAt);
         } else if (needsSnapshot != null) {
             KahluaTable sample = lua.table();
             sample.rawset("hunger", (double) needsSnapshot.hunger());
@@ -246,6 +267,7 @@ final class ALifeBrain implements AutoCloseable {
             sample.rawset("stress", (double) needsSnapshot.stress());
             needs.accept(sample, sentAt);
         }
+        if (snapshot.alive() && selfCareView != null) selfCare.observe(selfCareView, sentAt);
         var sample = lua.table();
         sample.rawset("generation", generation);
         sample.rawset("x", (double) snapshot.x());
@@ -292,6 +314,7 @@ final class ALifeBrain implements AutoCloseable {
     }
 
     void tick(MovementTransport transport, MovementTransport stop, boolean awaitingStop, boolean movementConfirmed) throws IOException {
+        careMovementConfirmed = movementConfirmed && !awaitingStop && !stopRequested;
         var actor = walking.actor();
         requestedFacing = null;
         if (actor.getZi() != floor || actor.getCurrentSquare() == null) {

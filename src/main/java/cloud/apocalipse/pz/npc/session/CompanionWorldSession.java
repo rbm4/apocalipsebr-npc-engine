@@ -4,6 +4,7 @@ import cloud.apocalipse.pz.companion.Wire;
 import cloud.apocalipse.pz.companion.ModWire;
 import cloud.apocalipse.pz.companion.ObservationWire;
 import cloud.apocalipse.pz.companion.ActionWire;
+import cloud.apocalipse.pz.companion.SelfCareWire;
 import se.krka.kahlua.vm.JavaFunction;
 import cloud.apocalipse.pz.companion.ZombieWire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.CompanionBehavior;
@@ -168,7 +169,7 @@ public final class CompanionWorldSession implements AutoCloseable {
             throw new IOException("Companion observation belongs to another actor lease");
         }
         applyZombies(result.zombies(), sentAt);
-        alifeBrain.observe(result.snapshot(), result.needs(), Long.toString(generation), sentAt);
+        alifeBrain.observe(result.snapshot(), result.needs(), result.selfCare(), Long.toString(generation), sentAt);
     }
 
     private Wire.MovementRequest movementSample(PlayerPacket update) {
@@ -197,6 +198,20 @@ public final class CompanionWorldSession implements AutoCloseable {
     public Wire.MovementRequest pendingMovement() { return pendingMovement; }
     public boolean hasQueuedAction() { return alifeBrain != null && alifeBrain.hasQueuedDoor(); }
     public ActionWire.Request dispatchAction() { return alifeBrain.dispatchDoor(); }
+
+    /** Returns whether a self-care request is ready for transport. */
+    public boolean hasQueuedSelfCare() { return alifeBrain != null && alifeBrain.hasQueuedSelfCare(); }
+
+    /** Dispatches a self-care request on the native owner thread. */
+    public SelfCareWire.Request dispatchSelfCare() {
+        return alifeBrain == null ? null : alifeBrain.dispatchSelfCare();
+    }
+
+    /** Confirms a self-care result on the native owner thread. */
+    public void confirmSelfCare(SelfCareWire.Request request, SelfCareWire.Result result) throws IOException {
+        if (alifeBrain == null) throw new IOException("Unexpected companion self-care result");
+        alifeBrain.confirmSelfCare(request, result);
+    }
 
     public void confirmAction(ActionWire.Request request, ActionWire.Result result) throws IOException {
         if (result.operation() != request.operation()) throw new IOException("Companion action result has the wrong operation");

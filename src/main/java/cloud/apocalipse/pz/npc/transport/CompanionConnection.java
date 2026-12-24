@@ -4,6 +4,7 @@ import cloud.apocalipse.pz.companion.Wire;
 import cloud.apocalipse.pz.companion.ActionWire;
 import cloud.apocalipse.pz.companion.ModWire;
 import cloud.apocalipse.pz.companion.ObservationWire;
+import cloud.apocalipse.pz.companion.SelfCareWire;
 import cloud.apocalipse.pz.companion.ZombieWire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.Companion;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.CompanionBehavior;
@@ -247,6 +248,7 @@ public final class CompanionConnection {
                     || response == ZOMBIE_RESULT && frame.size() > ZombieWire.RESULT_BYTES
                     || response == OBSERVE_RESULT && frame.size() > ObservationWire.RESULT_BYTES
                     || response == ACTOR_ACTION_RESULT && frame.size() > ActionWire.RESULT_BYTES
+                    || response == ACTOR_SELF_CARE_RESULT && frame.size() > SelfCareWire.RESULT_BYTES
                     || response == MOD_RESULT && frame.size() > ModWire.MAX_RESULT_BYTES) {
                 throw new IOException("Invalid companion response to " + command);
             }
@@ -261,6 +263,18 @@ public final class CompanionConnection {
                     "elapsedMs=" + elapsed, failure.getClass().getSimpleName());
             throw new IOException("Companion " + command + " sequence=" + request + " failed after " + elapsed + "ms", failure);
         }
+    }
+
+    SelfCareWire.Result exchangeSelfCare(DataInputStream input, DataOutputStream output, long generation,
+            SelfCareWire.Request request) throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        request.write(new DataOutputStream(bytes));
+        SelfCareWire.Result result = SelfCareWire.Result.read(contentExchange(input, output, generation,
+                ACTOR_SELF_CARE, ACTOR_SELF_CARE_RESULT, bytes.toByteArray()));
+        if (result.operation() != request.operation()) {
+            throw new IOException("Companion self-care operation mismatch");
+        }
+        return result;
     }
 
     private void maintain(DataInputStream input, DataOutputStream output, long generation, boolean persistent, boolean gameplay, boolean indefinite)
@@ -340,6 +354,17 @@ public final class CompanionConnection {
                         var result = ActionWire.Result.read(contentExchange(input, output, generation,
                                 ACTOR_ACTION, ACTOR_ACTION_RESULT, bytes.toByteArray()));
                         awaitContent(() -> { world.confirmAction(action, result); return null; }, input, output, generation, ownerDeadline);
+                        bytes.reset();
+                    }
+                }
+                if (world.hasQueuedSelfCare()) {
+                    long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
+                    SelfCareWire.Request care = awaitContent(world::dispatchSelfCare, input, output, generation,
+                            ownerDeadline);
+                    if (care != null) {
+                        SelfCareWire.Result result = exchangeSelfCare(input, output, generation, care);
+                        awaitContent(() -> { world.confirmSelfCare(care, result); return null; }, input, output,
+                                generation, ownerDeadline);
                         bytes.reset();
                     }
                 }

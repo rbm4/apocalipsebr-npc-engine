@@ -22,6 +22,9 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
     local threat, contacts = nil, {}
     local currentObservation, observationAgeMs
     local needWish
+    local function tickSelfCare(wish, safe)
+        return callbacks.selfCare ~= nil and callbacks.selfCare(wish, safe) == true
+    end
     local followName, leaderIdentity
     local nextFollowRetarget = 0
     local leader = {
@@ -237,11 +240,13 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             data.ProjectALifeSneakActive = sample ~= nil and sample.gait == "sneak" or nil
             if sample == nil then
                 refreshFollow(nil)
+                tickSelfCare(nil, false)
                 return nil
             end
             observation.x, observation.y, observation.z = sample.x, sample.y, sample.z
             observation.health, observation.endurance, observation.alive = sample.health, sample.endurance, sample.alive
             if not sample.alive or sample.asleep or sample.onFloor or sample.z ~= z then
+                tickSelfCare(nil, false)
                 Ledger.cancelActor(uid, record.generation, "headless_body_unavailable")
                 -- The watchdog rejects action handlers for dead shells, so the
                 -- host must also stop any route that survived ledger cancellation.
@@ -251,8 +256,13 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             needWish = Needs.needWish(needs)
             if sample ~= previous then applyContacts(sample) end
             refreshFollow(sample)
-            if not sample.complete and threat == nil and followName == nil then return nil end
-            Decisions.tick(1)
+            local selfCareSafe = sample.complete and threat == nil
+            local selfCareActive = tickSelfCare(needWish, selfCareSafe)
+            local skipDecisionTick = selfCareActive and selfCareSafe
+            if not skipDecisionTick then
+                if not sample.complete and threat == nil and followName == nil then return nil end
+                Decisions.tick(1)
+            end
             if ProjectALife.ModuleRegistry.lastError ~= nil then error(ProjectALife.ModuleRegistry.lastError) end
             return Decisions.states[uid]
         end,

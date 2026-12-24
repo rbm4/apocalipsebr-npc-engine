@@ -45,7 +45,9 @@ The observation facade exposes native replica coordinates, health and endurance,
 
 `Endurance.tick` has an optional observation adapter. It reads the native `IsoPlayer` endurance and maps it into A-Life's configured endurance range, preserving behavior thresholds without synthetic drain/recovery. The companion currently reads the local replica's physiology, which is restored at admission. Continuous authoritative physiology and synchronization require a separate server and protocol milestone.
 
-Combat, healing, scavenging, search actions that mutate world state, fortification and other gameplay operations require additional server capabilities. The headless runtime switches off the unsupported registered action modules, and its combat entry point refuses attacks before using the upstream native zombie-shell executor. The selected patrol profile, movement and retreat are the first capabilities running through the complete decision scheduler. Loading a module through `require` only establishes that it compiles and initializes in the isolated Kahlua environment; it does not establish gameplay readiness.
+The headless runtime now consumes the detached self-care view from the same accepted needs observation. `ALifeSelfCare` prioritizes a bandage request for the lowest bleeding-part bit when an eligible dressing is carried, otherwise maps the Lua drink, food, or rest wish. It uses three-second view freshness, 200 ms polling, cancellation on unsafe movement or threat, and a newer-view gate after terminal results. The server validates the active lease, actor location, exact root item and bleeding body part before commit. DRINK uses native `DrinkFluid` for non-tainted pure water, up to 0.25 L per action; eligible Food drinks and EAT use native `Eat`. BANDAGE applies the native bandage state and one-use item removal; REST applies only the modeled Lua fatigue relief at commit. The runtime does not issue SLEEP or change native asleep/fatigue state.
+
+Combat, other healing, scavenging, search actions that mutate world state, fortification and other gameplay operations require additional server capabilities. The headless runtime switches off the unsupported registered action modules, and its combat entry point refuses attacks before using the upstream native zombie-shell executor. The selected patrol profile, movement, retreat and the limited self-care actions above run through the decision and authority paths. Loading a module through `require` only establishes that it compiles and initializes in the isolated Kahlua environment; it does not establish gameplay readiness.
 
 ### Subsystem checks
 
@@ -57,8 +59,9 @@ Combat, healing, scavenging, search actions that mutate world state, fortificati
 | Movement and action ledger | Patrol goal, ledger registration, completion, failed routes, rejected-goal patrol advancement, and hold-order cancellation; four autonomous routes completed on the dedicated server | Validate more complex movement, traversal and gait options |
 | Perception and survival | Contact input interrupts a patrol, cancels the active ledger action and selects an upstream retreat goal in Kahlua | A controlled live zombie-threat scenario and additional entities, sound, remembered targets and cover |
 | Endurance observation | Native-normalized observation drives the original configured maximum without custom metabolism | Continuous native server vitals synchronization |
+| Self-care | Deterministic `ALifeSelfCareTest`; fixture coverage for needs relief, replay history and wire observations | Live server acceptance; native sleep/wake and other healing actions remain unsupported |
 | Lifecycle cleanup | Upstream decision state forgotten and watchdog unbound in Kahlua; live companion released without cleanup error | Persist semantic memory and extend cancellation to future action types |
-| Combat and other action modules | Capability guards, source loading | Native validated attack, equip, loot, heal and world mutation ports |
+| Combat and other action modules | Capability guards, source loading | Native validated attack, equip, loot, other healing and world mutation ports |
 
 ## Progress ledger
 

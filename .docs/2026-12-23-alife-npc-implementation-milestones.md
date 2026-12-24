@@ -123,9 +123,11 @@ actions, and persists inventory through the existing player mutation path.
 
 **Done when.** A companion aims, fires, reloads and responds to ammunition loss or obstruction. Each accepted shot resolves once, ammunition and presentation agree with the server, and A-Life can withdraw when the weapon is unusable.
 
+**Scope handoff.** Verify Milestone 9 with a server-equipped firearm. Selecting and equipping a carried item belongs to Milestone 10; fresh companions continue to start with a crowbar.
+
 ## 10. Scavenging and exploration
 
-**Scope.** Add a bounded, read-only spatial and inventory view for squares, rooms, buildings, containers and items. Expose stable identifiers and revisions. Connect open and transfer actions through validated, atomic server operations, then enable supported search and scavenging planners. Add sound, damage and world clues where the active planners consume them.
+**Scope.** Add a bounded, read-only spatial and inventory view for squares, rooms, buildings, containers and items. Expose stable identifiers and revisions. Connect open and transfer actions through validated, atomic server operations, then enable supported search and scavenging planners. Add sound, damage and world clues where the active planners consume them. Add selection and equip of an already-owned item by stable identity. A-Life waits for a server-confirmed native equipment update before using the item.
 
 **Done when.** A scavenger identifies a real container, reaches it and obtains a needed item. It replans when contents change, vanish or no longer fit. Competing transfers and reconnects preserve inventory consistency.
 

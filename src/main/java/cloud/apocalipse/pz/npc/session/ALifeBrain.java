@@ -123,6 +123,16 @@ final class ALifeBrain implements AutoCloseable {
         callbacks.rawset("loadedAt", (JavaFunction) (frame, count) -> frame.push(count == 3
                 && frame.get(0) instanceof Double x && frame.get(1) instanceof Double y
                 && frame.get(2) instanceof Double z && walking.walkablePosition(x, y, z)));
+        callbacks.rawset("tacticalRoute", (JavaFunction) (frame, count) -> frame.push(count == 6
+                && frame.get(0) instanceof Double fromX && frame.get(1) instanceof Double fromY
+                && frame.get(2) instanceof Double fromZ && frame.get(3) instanceof Double toX
+                && frame.get(4) instanceof Double toY && frame.get(5) instanceof Double toZ
+                && walking.tacticalRoute(fromX, fromY, fromZ, toX, toY, toZ)));
+        callbacks.rawset("tacticalSight", (JavaFunction) (frame, count) -> frame.push(count == 6
+                && frame.get(0) instanceof Double fromX && frame.get(1) instanceof Double fromY
+                && frame.get(2) instanceof Double fromZ && frame.get(3) instanceof Double toX
+                && frame.get(4) instanceof Double toY && frame.get(5) instanceof Double toZ
+                ? walking.tacticalSight(fromX, fromY, fromZ, toX, toY, toZ) : null));
         runtime = (KahluaTable) lua.call(lua.require("HeadlessNPC/DecisionRuntime"),
                 actor.getUsername(), (double) actor.getX(), (double) actor.getY(), (double) floor, callbacks,
                 GameTime.getInstance().getWorldAgeHours(), (double) GameTime.getInstance().getMonth(),

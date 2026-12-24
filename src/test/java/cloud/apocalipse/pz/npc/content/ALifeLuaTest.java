@@ -10,6 +10,63 @@ class ALifeLuaTest {
         assertNotNull(lua.require("ProjectALife/Decisions/ALifeDecisionLoop"));
     }
 
+    @Test void retreatCoverSelectionUsesOnlyVerifiedHeadlessGeometry() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local routeUsable, sightResult = true, "blocked"
+                local routeCalls, sightCalls, fallbackCalls, starts = 0, 0, 0, 0
+                local callbacks = {
+                    start = function() starts=starts+1; return true end,
+                    status = function() return "idle" end,
+                    cancel = function() return true end,
+                    tacticalRoute = function(x,y,z,tx,ty,tz)
+                        routeCalls=routeCalls+1
+                        assert(type(x)=="number" and type(y)=="number" and type(z)=="number")
+                        assert(type(tx)=="number" and type(ty)=="number" and type(tz)=="number")
+                        return routeUsable
+                    end,
+                    tacticalSight = function(x,y,z,tx,ty,tz)
+                        sightCalls=sightCalls+1
+                        assert(type(x)=="number" and type(y)=="number" and type(z)=="number")
+                        assert(type(tx)=="number" and type(ty)=="number" and type(tz)=="number")
+                        return sightResult
+                    end,
+                    retreatTarget = function(x,y) fallbackCalls=fallbackCalls+1; return {x=x,y=y,z=0} end,
+                }
+                local brain = create("cover-selection-bot",100,100,0,callbacks)
+                local shell = ProjectALife.Watchdog.bindings["cover-selection-bot"].shell
+                local target = {
+                    getX = function() return 108 end,
+                    getY = function() return 100 end,
+                    getZ = function() return 0 end,
+                }
+                assert(ProjectALife.Sight.hides("blocked") == true)
+                assert(ProjectALife.Sight.hides("clear") == false)
+                local cover = ProjectALife.Survival.retreatTarget(shell,target,8)
+                assert(cover ~= nil and cover.z == 0 and fallbackCalls == 0)
+                local coverDistance = math.sqrt((cover.x-100)^2+(cover.y-100)^2)
+                local threatDistance = math.sqrt((cover.x-108)^2+(cover.y-100)^2)
+                assert(coverDistance <= 8.01 and threatDistance >= 8)
+                assert(routeCalls > 0 and sightCalls > 0 and sightCalls <= 16)
+
+                sightResult = "clear"
+                local beforeClearSight = sightCalls
+                assert(ProjectALife.Survival.retreatTarget(shell,target,8) ~= nil)
+                assert(fallbackCalls == 1 and sightCalls > beforeClearSight)
+
+                routeUsable, sightResult = false, "blocked"
+                local beforeUnviableSight = sightCalls
+                assert(ProjectALife.Survival.retreatTarget(shell,target,8) ~= nil)
+                assert(fallbackCalls == 2 and sightCalls == beforeUnviableSight)
+                assert(starts == 0)
+                brain.close()
+                assert(#caught == 0, table.concat(caught," | "))
+                return true
+                """, "retreat-cover-geometry-adapter-test"));
+    }
+
     @Test void fullLoopSchedulesPatrolAndSettlesLedger() throws Exception {
         var lua = runtime();
         captureProtectedErrors(lua);
@@ -518,6 +575,48 @@ class ALifeLuaTest {
                 assert(#caught == 0, table.concat(caught," | "))
                 return true
                 """, "rejected-firearm-retreat-policy-test"));
+    }
+
+    @Test void firearmPolicyReloadsAnInsertedEmptyMagazineOnce() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local weapon = {id=56, fullType="Base.Pistol", currentAmmo=0, maxAmmo=9,
+                    magazineType="Base.Magazine", containsClip=true, roundChambered=false, hasChamber=true}
+                local magazine = {id=57, fullType="Base.Magazine", currentAmmo=6, maxAmmo=10}
+                local submissions = {}
+                local callbacks = {
+                    start = function() return false end,
+                    status = function() return "idle" end,
+                    cancel = function() return true end,
+                    submitFirearm = function(id, lease, kind, weaponId, targetId)
+                        submissions[#submissions+1] = {id=id,lease=lease,kind=kind,weaponId=weaponId,targetId=targetId}
+                        return true
+                    end,
+                    nativePrimaryHandWeapon = function() return weapon end,
+                    nativeReloadMagazine = function() return magazine end,
+                }
+                local sample = observed(100,100,0,0.8,{
+                    {id=9,identity="z:9:1",zombie=true,kind="SERVER_ZOMBIE",x=105,y=100,z=0}
+                })
+                sample.generation = "lease-inserted-empty"
+                sample.alive, sample.asleep, sample.onFloor = true, false, false
+                sample.complete, sample.firearmEquipmentConfirmed = true, true
+                sample.direction = 0
+                local brain = create("firearm-inserted-empty",100,100,0,callbacks)
+                brain.tick(1000,sample,5)
+                assert(#submissions == 1 and submissions[1].kind == "reload")
+                assert(submissions[1].targetId == nil and submissions[1].weaponId == 56)
+                brain.tick(1100,sample,5)
+                assert(#submissions == 1)
+                assert(brain.resolveFirearm(submissions[1].id,"lease-inserted-empty","resolved","server_resolved") == true)
+                brain.tick(1200,sample,5)
+                assert(#submissions == 1)
+                brain.close()
+                assert(#caught == 0, table.concat(caught," | "))
+                return true
+                """, "inserted-empty-magazine-reload-policy-test"));
     }
 
     @Test void localFirearmQueueRejectionDoesNotSuppressExistingDecisions() throws Exception {

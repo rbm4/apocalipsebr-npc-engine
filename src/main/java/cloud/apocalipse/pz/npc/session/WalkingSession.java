@@ -28,6 +28,7 @@ import zombie.core.skinnedmodel.population.HairStyles;
 import zombie.core.skinnedmodel.population.PopTemplateManager;
 import zombie.iso.IsoCell;
 import zombie.iso.IsoGridSquare;
+import zombie.iso.LosUtil;
 import zombie.iso.objects.IsoDoor;
 import zombie.network.GameClient;
 import zombie.network.packets.character.PlayerPacket;
@@ -159,6 +160,74 @@ final class WalkingSession implements AutoCloseable {
         var current = tile(actor.getX(), actor.getY());
         var next = new Tile(destination.x(), destination.y());
         return Math.abs(current.x() - next.x()) + Math.abs(current.y() - next.y()) == 1 && canCross(current, next);
+    }
+
+    boolean tacticalRoute(double fromX, double fromY, double fromZ,
+            double toX, double toY, double toZ) {
+        int steps = tacticalSteps(fromX, fromY, fromZ, toX, toY, toZ);
+        if (steps < 0 || !tacticalSquaresLoaded(fromX, fromY, toX, toY, steps, true)) return false;
+        try {
+            if (LosUtil.lineClear(cell, (int)Math.floor(fromX), (int)Math.floor(fromY), actor.getZi(),
+                    (int)Math.floor(toX), (int)Math.floor(toY), actor.getZi(), false)
+                    != LosUtil.TestResults.Clear) return false;
+            int previousX = (int)Math.floor(fromX);
+            int previousY = (int)Math.floor(fromY);
+            IsoGridSquare previous = cell.getGridSquare(previousX, previousY, actor.getZi());
+            for (int index = 1; index <= steps; index++) {
+                double fraction = (double)index / steps;
+                int nextX = (int)Math.floor(fromX + (toX - fromX) * fraction);
+                int nextY = (int)Math.floor(fromY + (toY - fromY) * fraction);
+                if (nextX == previousX && nextY == previousY) continue;
+                IsoGridSquare next = cell.getGridSquare(nextX, nextY, actor.getZi());
+                if (previous.getDoorTo(next) instanceof IsoDoor
+                        || previous.testCollideAdjacentAdvanced(nextX - previousX, nextY - previousY, 0, false)) {
+                    return false;
+                }
+                previousX = nextX;
+                previousY = nextY;
+                previous = next;
+            }
+            return true;
+        } catch (RuntimeException | LinkageError failure) {
+            return false;
+        }
+    }
+
+    String tacticalSight(double fromX, double fromY, double fromZ,
+            double toX, double toY, double toZ) {
+        int steps = tacticalSteps(fromX, fromY, fromZ, toX, toY, toZ);
+        if (steps < 0 || !tacticalSquaresLoaded(fromX, fromY, toX, toY, steps, false)) return null;
+        try {
+            var result = LosUtil.lineClear(cell, (int)Math.floor(fromX), (int)Math.floor(fromY), actor.getZi(),
+                    (int)Math.floor(toX), (int)Math.floor(toY), actor.getZi(), false);
+            if (result == LosUtil.TestResults.Blocked
+                    || result == LosUtil.TestResults.ClearThroughClosedDoor) return "blocked";
+            return result == LosUtil.TestResults.Clear ? "clear" : null;
+        } catch (RuntimeException | LinkageError failure) {
+            return null;
+        }
+    }
+
+    private int tacticalSteps(double fromX, double fromY, double fromZ,
+            double toX, double toY, double toZ) {
+        if (!Double.isFinite(fromX) || !Double.isFinite(fromY) || !Double.isFinite(fromZ)
+                || !Double.isFinite(toX) || !Double.isFinite(toY) || !Double.isFinite(toZ)
+                || fromZ != actor.getZi() || toZ != actor.getZi()) return -1;
+        double distance = Math.hypot(toX - fromX, toY - fromY);
+        if (!Double.isFinite(distance) || distance > 18) return -1;
+        return Math.max(1, (int)Math.ceil(distance * 4));
+    }
+
+    private boolean tacticalSquaresLoaded(double fromX, double fromY, double toX, double toY,
+            int steps, boolean requireWalkable) {
+        for (int index = 0; index <= steps; index++) {
+            double fraction = (double)index / steps;
+            IsoGridSquare square = cell.getGridSquare(
+                    (int)Math.floor(fromX + (toX - fromX) * fraction),
+                    (int)Math.floor(fromY + (toY - fromY) * fraction), actor.getZi());
+            if (square == null || requireWalkable && !walkable(square)) return false;
+        }
+        return true;
     }
 
     void start(PathTarget destination) {

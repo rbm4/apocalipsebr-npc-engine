@@ -66,6 +66,8 @@ end
 function ProjectALife.FireManeuver.find(shell,target,options)
     local self = ProjectALife.FireManeuver
     local retreat = options.mode == "retreat"
+    local route = options.route or self.route
+    local ray = options.ray or self.ray
     if retreat then
         if not ProjectALife.FeatureGate.flag("Combat_RetreatLOS",true) then return nil end
     elseif not self.enabled() then return nil end
@@ -90,10 +92,10 @@ function ProjectALife.FireManeuver.find(shell,target,options)
             point.toThreat=math.sqrt((point.x-target:getX())^2+(point.y-target:getY())^2)
             local progress=distance-point.toThreat
             if point.toSelf<=radius+0.01 and point.toSelf>=1 and ((retreat and progress<=0)
-                    or (not retreat and progress>=1)) and self.route(shell,origin,point)
+                    or (not retreat and progress>=1)) and route(shell,origin,point)
                     and (retreat or options.actor==nil or ProjectALife.Combat.positionOfferAllowed(options.actor,shell,point,
                         {ranged=true,weapon=options.weapon,target=target})) then
-                local sight=self.ray(budget,target:getX(),target:getY(),target:getZ(),point.x,point.y,point.z)
+                local sight=ray(budget,target:getX(),target:getY(),target:getZ(),point.x,point.y,point.z)
                 if ProjectALife.Sight.hides(sight) then
                     point.peek=not retreat and self.peek(shell,target,point,budget) or nil
                     if retreat or (point.peek~=nil and (options.actor==nil or ProjectALife.Combat.positionOfferAllowed(options.actor,shell,point.peek,

@@ -3,10 +3,15 @@
 require "ProjectALife/Companions/ALifeCompanionNeeds"
 local Needs = ProjectALife.CompanionNeeds
 local Decisions = require "ProjectALife/Decisions/ALifeDecisionLoop"
+local FireManeuver = require "ProjectALife/Behaviours/ALifeFireManeuver"
 local Registry = ProjectALife.ActorRegistry
 local Watchdog = ProjectALife.Watchdog
 local Ledger = ProjectALife.ActionLedger
 local Profiles = ProjectALife.BehaviorProfiles
+
+local function finiteNumber(value)
+    return type(value) == "number" and value == value and value > -math.huge and value < math.huge
+end
 
 -- The isolated host can roam, retreat and request nearby server-owned melee.
 -- Other combat, scavenging and group doctrines require additional authority ports.
@@ -190,6 +195,33 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             return list
         end},
         survival = {retreat = true, retreatTarget = function(subject, contact, distance)
+            if type(callbacks.tacticalRoute) == "function" and type(callbacks.tacticalSight) == "function" then
+                local cover = FireManeuver.find(subject, contact, {
+                    mode = "retreat",
+                    distance = distance,
+                    route = function(_, from, point)
+                        if type(from) ~= "table" or type(point) ~= "table"
+                            or not finiteNumber(from.x) or not finiteNumber(from.y) or not finiteNumber(from.z)
+                            or not finiteNumber(point.x) or not finiteNumber(point.y) or not finiteNumber(point.z)
+                            or math.abs(from.z - point.z) >= 0.4 then return false end
+                        return callbacks.tacticalRoute(from.x, from.y, from.z,
+                            point.x, point.y, point.z) == true
+                    end,
+                    ray = function(budget, x, y, z, targetX, targetY, targetZ)
+                        if type(budget) ~= "table" or not finiteNumber(budget.left) or budget.left <= 0 then
+                            return nil
+                        end
+                        budget.left = budget.left - 1
+                        local sight = callbacks.tacticalSight(x, y, z, targetX, targetY, targetZ)
+                        if sight == "blocked" or sight == "clear" then return sight end
+                        return nil
+                    end,
+                })
+                if type(cover) == "table" and finiteNumber(cover.x) and finiteNumber(cover.y)
+                    and finiteNumber(cover.z) and math.abs(cover.z - subject:getZ()) < 0.4 then
+                    return cover
+                end
+            end
             local goal = ProjectALife.Survival.directRetreatTarget(subject, contact, distance)
             if goal == nil or callbacks.retreatTarget == nil then return goal end
             return callbacks.retreatTarget(goal.x, goal.y, contact:getX(), contact:getY())
@@ -291,9 +323,6 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
     end
     local function bodyUnavailable(sample)
         return sample == nil or not sample.alive or sample.asleep or sample.onFloor or sample.z ~= z
-    end
-    local function finiteNumber(value)
-        return type(value) == "number" and value == value and value > -math.huge and value < math.huge
     end
     local function liveFreshSample(sample, ageMs)
         return sample ~= nil and sample.alive == true and sample.asleep == false
@@ -536,7 +565,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         if primary == nil or type(primary.IsWeapon) ~= "function" or primary:IsWeapon() ~= true
             or type(primary.getID) ~= "function" or type(primary.getMagazineType) ~= "function"
             or type(primary.isContainsClip) ~= "function" or type(primary.isRoundChambered) ~= "function"
-            or type(primary.haveChamber) ~= "function" then
+            or type(primary.getCurrentAmmoCount) ~= "function" or type(primary.haveChamber) ~= "function" then
             firearmAimTarget = nil
             return false, false
         end
@@ -560,7 +589,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             return false, false
         end
         local chambered = primary:isRoundChambered() == true
-        if not chambered and primary:haveChamber() == true and primary:isContainsClip() ~= true then
+        if not chambered and primary:haveChamber() == true and primary:getCurrentAmmoCount() == 0 then
             local magazine = magazineForReload(primary)
             if magazine ~= nil then
                 local id = beginFirearm("reload", weaponId)

@@ -36,11 +36,12 @@ return function(port, shell)
             if seen.zombie and seen.visible ~= false and seen.z == sample.z then
                 local d = math.sqrt((seen.x - sample.x)^2 + (seen.y - sample.y)^2)
                 if d <= PRESSURE_RANGE and not seen.staggered then crowd = crowd + 1 end
-                if encounter ~= nil and seen.identity == encounter.target and seen.kind == "SERVER_ZOMBIE"
+                local eligible = seen.kind == "SERVER_ZOMBIE" or seen.kind == "CLIENT_ZOMBIE"
+                if encounter ~= nil and seen.identity == encounter.target and eligible
                         and d <= ENGAGE_RANGE then
                     retained, retainedDistance = seen, d
                 end
-                if seen.kind == "SERVER_ZOMBIE" and d <= ENGAGE_RANGE and (target == nil
+                if eligible and d <= ENGAGE_RANGE and (target == nil
                         or (target.staggered == true and seen.staggered ~= true)
                         or ((target.staggered == true) == (seen.staggered == true) and d < distance)) then
                     target, distance = seen, d

@@ -720,7 +720,8 @@ final class ALifeBrain implements AutoCloseable {
         if (queuedMelee != null || inFlightMelee != null) return true;
         if (meleeOperation == Long.MAX_VALUE) return false;
         for (var target : meleeSnapshot.contacts()) {
-            if (target.kind() != ObservationWire.Kind.SERVER_ZOMBIE || !target.identity().equals(identity)
+            if ((target.kind() != ObservationWire.Kind.SERVER_ZOMBIE && target.kind() != ObservationWire.Kind.CLIENT_ZOMBIE)
+                    || !target.identity().equals(identity)
                     || target.z() != meleeSnapshot.z()
                     || Math.hypot(target.x() - meleeSnapshot.x(), target.y() - meleeSnapshot.y()) > (shove ? .85 : 1)) continue;
             if (meleeOperation != 0 && now - meleeCooldownStarted < MELEE_COOLDOWN_NANOS) {

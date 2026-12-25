@@ -28,7 +28,9 @@ final class CompanionReplies {
 
     synchronized CompletableFuture<Reply> expect(Wire.Kind kind, long generation, long request) throws IOException {
         if (failure != null) throw failure;
-        if (pending.size() >= 2 || pending.containsKey(request)) throw new IOException("Companion reply window exceeded");
+        if (pending.size() >= 2 + Wire.ACTOR_SLOTS || pending.containsKey(request)) {
+            throw new IOException("Companion reply window exceeded");
+        }
         var result = new CompletableFuture<Reply>();
         pending.put(request, new Pending(kind, generation, result));
         return result;

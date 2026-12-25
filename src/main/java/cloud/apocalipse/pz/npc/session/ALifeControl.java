@@ -162,7 +162,9 @@ final class ALifeControl implements AutoCloseable {
                 "order=" + state.order().name().toLowerCase(Locale.ROOT), "active=" + runtime.rawget("active"),
                 "module=" + runtime.rawget("module"), "state=" + runtime.rawget("kind"), "intent=" + runtime.rawget("intent"),
                 "action=" + runtime.rawget("action"), "anchor=" + (state.anchor() == null ? "admission" : state.anchor()),
-                "leader=" + (state.leader() == null ? "none" : state.leader()), "need=" + runtime.rawget("needWish"));
+                "leader=" + (state.leader() == null ? "none" : state.leader()), "need=" + runtime.rawget("needWish"),
+                "clueSearches=" + runtime.rawget("clueSearches"), "clueRooms=" + runtime.rawget("clueRooms"),
+                "soundLeads=" + runtime.rawget("soundLeads"));
         worldStatus();
     }
 
@@ -173,6 +175,19 @@ final class ALifeControl implements AutoCloseable {
             return;
         }
         var rooms = (KahluaTable) view.rawget("rooms");
+        var knowledge = (KahluaTable) view.rawget("knowledge");
+        if (knowledge != null) {
+            var buildings = (KahluaTable) knowledge.rawget("buildings");
+            var clues = (KahluaTable) knowledge.rawget("clues");
+            for (int index = 1; buildings.rawget((double) index) instanceof KahluaTable building; index++) {
+                LoginSession.event("ALIFE_WORLD_BUILDING", "id=" + building.rawget("id"),
+                        "revision=" + building.rawget("revision"));
+            }
+            for (int index = 1; clues.rawget((double) index) instanceof KahluaTable clue; index++) {
+                LoginSession.event("ALIFE_WORLD_CLUE", "kind=" + clue.rawget("kind"),
+                        "id=" + clue.rawget("id"), "building=" + clue.rawget("buildingId"));
+            }
+        }
         for (int index = 1; rooms.rawget((double) index) instanceof KahluaTable room; index++) {
             LoginSession.event("ALIFE_WORLD_ROOM", "id=" + room.rawget("id"), "revision=" + room.rawget("revision"),
                     "name=" + room.rawget("name"));

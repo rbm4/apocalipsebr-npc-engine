@@ -7,8 +7,8 @@
             "command": "mvn",
             "args": ["-f", "npc-shared/pom.xml", "install", "-DskipTests"],
             "options": {
-                "cwd": "${workspaceFolder}/../fep-npc-engine-fixtures",
-                "env": { "JAVA_HOME": "C:/Users/x316739/Downloads/jdk-27.0.1.0.3" }
+                "cwd": "${workspaceFolder}/../apocalipsebr-zomboid-patches",
+                "env": { "JAVA_HOME": "C:/Program Files/Java/jdk-25" }
             },
             "problemMatcher": []
         },
@@ -24,7 +24,7 @@
             "options": {
                 "cwd": "${workspaceFolder}",
                 "env": {
-                    "JAVA_HOME": "C:/Users/x316739/Downloads/jdk-27.0.1.0.3"
+                    "JAVA_HOME": "C:/Program Files/Java/jdk-25"
                 }
             },
             "problemMatcher": []
@@ -32,7 +32,7 @@
         {
             "label": "Check local NPC companion",
             "type": "process",
-            "command": "C:/Users/x316739/Downloads/jdk-27.0.1.0.3/bin/java.exe",
+            "command": "C:/Program Files/Java/jdk-25/bin/java.exe",
             "args": ["${workspaceFolder}/.vscode/LocalNpc.java", "check"],
             "problemMatcher": []
         },
@@ -52,9 +52,9 @@
                 "-DskipTests"
             ],
             "options": {
-                "cwd": "${workspaceFolder}/../fep-npc-engine-fixtures",
+                "cwd": "${workspaceFolder}/../apocalipsebr-zomboid-patches",
                 "env": {
-                    "JAVA_HOME": "C:/Users/x316739/Downloads/jdk-27.0.1.0.3"
+                    "JAVA_HOME": "C:/Program Files/Java/jdk-25"
                 }
             },
             "problemMatcher": []
@@ -62,11 +62,11 @@
         {
             "label": "Start Local PZ Server (NPC gameplay, non-Steam)",
             "type": "process",
-            "command": "C:/Users/x316739/Downloads/jdk-27.0.1.0.3/bin/java.exe",
+            "command": "C:/Program Files/Java/jdk-25/bin/java.exe",
             "args": [
                 "${workspaceFolder}/.vscode/LocalNpc.java",
                 "gameplay-server",
-                "${workspaceFolder}/../fep-npc-engine-fixtures/target/apocbr-agent.jar"
+                "${workspaceFolder}/../apocalipsebr-zomboid-patches/target/apocbr-agent.jar"
             ],
             "options": {
                 "cwd": "Z:/SteamLibrary/steamapps/common/ProjectZomboid"
@@ -81,12 +81,12 @@
         {
             "label": "Start Autonomous NPC Engine (local non-Steam)",
             "type": "process",
-            "command": "C:/Users/x316739/Downloads/jdk-27.0.1.0.3/bin/java.exe",
+            "command": "C:/Program Files/Java/jdk-25/bin/java.exe",
             "args": [
                 "${workspaceFolder}/.vscode/LocalNpc.java",
                 "npc",
                 "${workspaceFolder}/target/apocalipsebr-npc-engine-0.1.0-SNAPSHOT.jar",
-                "${workspaceFolder}/../fep-npc-engine-jar/projectzomboid.jar"
+                "Z:/SteamLibrary/steamapps/common/ProjectZomboid/projectzomboid.jar"
             ],
             "options": {
                 "cwd": "Z:/SteamLibrary/steamapps/common/ProjectZomboid"

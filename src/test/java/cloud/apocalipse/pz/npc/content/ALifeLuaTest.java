@@ -496,6 +496,119 @@ class ALifeLuaTest {
                 """, "headless-scavenge-consumables"));
     }
 
+    @Test void scavengingExploresFrontiersAndStopsWhenAnotherRoomRevealsSupplies() throws Exception {
+        var lua = runtime();
+        assertEquals(true, lua.evaluate("""
+                local goals, sends, cancelled = {}, {}, 0
+                local planner = require("HeadlessNPC/Scavenging")({
+                    request=function(intent) sends[#sends+1]=intent; return "1" end,
+                    result=function() end, cancelRequest=function() end,
+                    routeBusy=function() return false end,
+                    route=function(goal)
+                        local action = {status="running",goal=goal}
+                        goals[#goals+1]=action
+                        return action
+                    end,
+                    cancelRoute=function(action) cancelled=cancelled+1; action.status="failed" end
+                })
+                local actor = {x=100.5,y=100.5,z=0}
+                local empty = {sample="1",rooms={},containers={{id="1",revision="1",
+                    x=100,y=100,z=0,explored=true,contentsComplete=true,items={}}}}
+                assert(planner.tick(0,actor,empty,"bandage") and #goals == 1 and #sends == 0)
+                actor.x, actor.y = goals[1].goal.x, goals[1].goal.y
+                goals[1].status="complete"
+                local nextRoom = {sample="2",rooms={{id="2",z=0,minX=106,minY=98,maxX=110,maxY=103}},
+                    containers=empty.containers}
+                assert(planner.tick(1000,actor,nextRoom,"bandage") and #goals == 2)
+                local revealed = {sample="3",rooms=nextRoom.rooms,containers={{id="2",revision="7",
+                    x=106,y=100,z=0,explored=true,contentsComplete=true,items={{id="9",use="bandage"}}}}}
+                assert(planner.tick(1100,actor,revealed,"bandage") and cancelled == 1 and #sends == 0)
+                assert(planner.tick(1200,actor,revealed,"bandage") and #goals == 3)
+                actor.x, actor.y = goals[3].goal.x, goals[3].goal.y
+                goals[3].status="complete"
+                assert(planner.tick(2000,actor,revealed,"bandage") and sends[1] == "take 2 7 9")
+                return true
+                """, "headless-room-exploration"));
+    }
+
+    @Test void explorationBoundsFailedGoalsAndCancelsOnInterruption() throws Exception {
+        var lua = runtime();
+        assertEquals(true, lua.evaluate("""
+                local attempts, cancelled, blocked = 0, 0, true
+                local explore = require("HeadlessNPC/RoomExploration")({
+                    routeBusy=function() return false end,
+                    route=function(goal)
+                        attempts=attempts+1
+                        if not blocked then return {status="running"} end
+                    end,
+                    cancelRoute=function() cancelled=cancelled+1 end
+                })
+                local actor, world = {x=100.5,y=100.5,z=0}, {rooms={},containers={}}
+                for i=1,10 do explore.tick(i,actor,world,"drink") end
+                assert(attempts == 8)
+                blocked=false
+                assert(not explore.tick(100,actor,world,"drink"))
+                assert(explore.tick(30100,actor,world,"drink"))
+                assert(not explore.tick(30200,actor,world,nil) and cancelled == 1)
+                return true
+                """, "headless-exploration-bounds"));
+    }
+
+    @Test void worldKnowledgeUsesOriginalSoundAndBuildingSearchPolicies() throws Exception {
+        ALifeLua lua = runtime();
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/WorldClues"
+                getTimestampMs = function() return 1000 end
+                getCell = function() return nil end
+                local actor = {uid="knowledge-test",generation=1,memory={}}
+                local body = {x=100.5,y=100.5,z=0}
+                local shell = {getX=function() return body.x end,getY=function() return body.y end,
+                    getZ=function() return body.z end,getModData=function() return {} end}
+                local actions = {}
+                local planner = create({
+                    routeBusy=function() return false end,
+                    route=function(goal)
+                        local action={status="running",goal=goal}
+                        actions[#actions+1]=action
+                        return action
+                    end,
+                    cancelRoute=function(action) action.status="failed" end,
+                }, actor, shell)
+                local sound = {sample="1",knowledge={buildings={},squares={},clues={
+                    {kind="sound",id="17",x=104,y=100,z=0,radius=12,ageMs=500}}}}
+                planner.observe(sound)
+                planner.observe(sound)
+                assert(#ProjectALife.Investigation.marks == 1)
+                assert(ProjectALife.Investigation.marks[1].atMs == 500)
+                local clearRadius = ProjectALife.Investigation.audible(shell, ProjectALife.Investigation.marks[1])
+                ProjectALife.Investigation.marks[1].occluded = true
+                assert(ProjectALife.Investigation.audible(shell, ProjectALife.Investigation.marks[1]) < clearRadius)
+                ProjectALife.Investigation.marks[1].occluded = false
+                assert(planner.tick(1000,body,sound))
+                local _, _, leads = planner.status()
+                assert(leads == 1 and actions[1].goal.x == 104)
+                actions[1].status="complete"
+                body.x=104.5
+                local building = {id="42",goals={{roomId="7",x=104,y=100,z=0},
+                    {roomId="8",x=107,y=100,z=0}}}
+                local view = {sample="2",knowledge={buildings={building},
+                    squares={{x=104,y=100,z=0,walkable=true}},
+                    clues={{kind="generator",buildingId="42",x=104,y=100,z=0}}}}
+                planner.observe(view)
+                assert(ProjectALife.Clues.zones["b:42"] ~= nil)
+                assert(planner.tick(1100,body,view))
+                assert(actions[2].goal.roomId == "8")
+                body.x=107.5
+                actions[2].status="complete"
+                assert(not planner.tick(1200,body,view))
+                local searches, rooms = planner.status()
+                assert(searches == 1 and rooms == 2)
+                planner.observe({sample="3",knowledge={buildings={},squares={},clues=sound.knowledge.clues}})
+                assert(#ProjectALife.Investigation.marks == 1)
+                return true
+                """, "headless-world-knowledge"));
+    }
+
     @Test void nearbyWorldObservationsReplaceContentsAndClearWithTheBodyView() throws Exception {
         var lua = runtime();
         captureProtectedErrors(lua);

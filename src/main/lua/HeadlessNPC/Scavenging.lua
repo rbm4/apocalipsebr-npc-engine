@@ -2,6 +2,7 @@
 local RETRY_MS = 2500
 local RESULT_TIMEOUT_MS = 12000
 local OFFSETS = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
+local RoomExploration = require "HeadlessNPC/RoomExploration"
 
 local function distance(x, y, container)
     return math.abs(math.floor(x) - container.x) + math.abs(math.floor(y) - container.y)
@@ -18,9 +19,11 @@ end
 
 return function(port)
     local route, pending, refresh, rejected
+    local exploration = RoomExploration(port)
     local planner = {}
 
     function planner.cancel()
+        exploration.reset()
         if route ~= nil then port.cancelRoute(route.action) end
         route = nil
         if pending ~= nil then port.cancelRequest(pending.operation) end
@@ -47,9 +50,12 @@ return function(port)
             planner.cancel()
             return false
         end
-        if need == "waiting" then return true end
+        if need == "waiting" then exploration.stop(); return true end
         if route ~= nil and route.need ~= need then planner.cancel() end
-        if world == nil then return route ~= nil and route.action.status == "running" end
+        if world == nil then
+            exploration.stop()
+            return route ~= nil and route.action.status == "running"
+        end
         if refresh ~= nil and world.sample == refresh then return true end
         refresh = nil
 
@@ -83,7 +89,9 @@ return function(port)
             route = nil
         end
         target = target or known or unopened
-        if target == nil then return false end
+        if target == nil then return exploration.tick(now, body, world, need) end
+        -- A visible supply or unopened container takes precedence over exploration.
+        if exploration.stop() then return true end
         if distance(body.x, body.y, target) <= 1 then
             local item = matchingItem(target, need)
             local kind = item and "take" or "open"

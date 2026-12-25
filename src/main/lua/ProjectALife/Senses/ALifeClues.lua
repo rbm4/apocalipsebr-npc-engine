@@ -222,7 +222,8 @@ function Clues.engineFresh(id, now)
     return now - run.sinceMs <= Clues.vehicleFreshMs
 end
 
-local function zoneKeyFor(square, x, y, z)
+local function zoneKeyFor(square, x, y, z, buildingId)
+    if buildingId ~= nil then return "b:" .. tostring(buildingId) end
     local key
     pcall(function()
         local building = square ~= nil and square:getBuilding() or nil
@@ -259,13 +260,13 @@ local function countZones()
     return count
 end
 
-function Clues.record(kind, x, y, z, square)
+function Clues.record(kind, x, y, z, square, buildingId)
     if not Clues.enabled then return false end
     local evidence = EVIDENCE[kind]
     if evidence == nil then return false end
     if Clues.sources[evidence.source] == false then return false end
 
-    local key = zoneKeyFor(square, x, y, z)
+    local key = zoneKeyFor(square, x, y, z, buildingId)
     local zone = Clues.zones[key]
     if zone == nil then
         if countZones() >= Clues.maximumZones then evictWeakest() end
@@ -546,7 +547,7 @@ function Clues.homeKept(actor, zone)
     return true
 end
 
-function Clues.selectZone(actor, shell, now, maximumDistance)
+function Clues.selectZone(actor, shell, now, maximumDistance, observedSquares)
     if not Clues.enabled then return nil end
     local ok, sx, sy = pcall(function() return shell:getX(), shell:getY() end)
     if not ok then return nil end
@@ -582,7 +583,21 @@ function Clues.selectZone(actor, shell, now, maximumDistance)
     if not Clues.mayInvestigate(actor, shell, now) then return nil end
     Clues.reserve(best.key, actor.uid, now)
     Clues.beginInvestigating(actor, shell, now, Clues.investigatorTtlMs)
-    local x, y, z = standableNear(best.x, best.y, best.z)
+    local x, y, z
+    if observedSquares ~= nil then
+        local bestDistance
+        for _, square in ipairs(observedSquares) do
+            local distance = (square.x-best.x)^2 + (square.y-best.y)^2
+            if square.walkable and square.z == best.z and distance <= 4
+                    and (bestDistance == nil or distance < bestDistance) then
+                x, y, z = square.x + 0.5, square.y + 0.5, square.z
+                bestDistance = distance
+            end
+        end
+        if x == nil then Clues.release(actor, best.key); return nil end
+    else
+        x, y, z = standableNear(best.x, best.y, best.z)
+    end
     return { x = x, y = y, z = z, key = best.key, score = best.score }
 end
 
@@ -597,7 +612,16 @@ function Clues.markSearched(actor, key, suppliedNow)
     return true
 end
 
-function Clues.roomsToSearch(square, maximum)
+function Clues.roomsToSearch(square, maximum, observedBuilding)
+    if observedBuilding ~= nil then
+        local result = {}
+        local limit = math.max(1, math.floor(tonumber(maximum) or Clues.maximumRooms))
+        for _, goal in ipairs(observedBuilding.goals or {}) do
+            if #result >= limit then break end
+            result[#result + 1] = {x=goal.x+0.5, y=goal.y+0.5, z=goal.z, roomId=goal.roomId}
+        end
+        return #result > 0 and result or nil
+    end
     if square == nil then return nil end
     local rooms
     pcall(function()

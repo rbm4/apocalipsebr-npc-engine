@@ -79,7 +79,9 @@ function Investigation.audible(shell, mark)
     if type(shell.getZ) == "function" then floors = math.abs(shell:getZ() - mark.z) end
     radius = radius * (Investigation.number("Hearing_FloorPercent", 50, 0, 100) / 100) ^ floors
     local sight = ProjectALife.Sight
-    if sight ~= nil and type(sight.between) == "function" then
+    if mark.occluded ~= nil then
+        if mark.occluded then radius = radius * Investigation.number("Hearing_WallPercent", 50, 0, 100) / 100 end
+    elseif sight ~= nil and type(sight.between) == "function" then
         local answer = sight.between(shell:getX(), shell:getY(), type(shell.getZ) == "function" and shell:getZ() or mark.z, mark.x, mark.y, mark.z)
         if sight.hides(answer) then
             radius = radius * Investigation.number("Hearing_WallPercent", 50, 0, 100) / 100
@@ -148,7 +150,7 @@ function Investigation.canInterrupt(state)
     return Investigation.hearingOn() and state.kind == "movement" and Investigation.passiveIntents[tostring(state.intent)] == true
 end
 
-function Investigation.note(x, y, z, radius, holdMs, sourceGroup, kind, target, source)
+function Investigation.note(x, y, z, radius, holdMs, sourceGroup, kind, target, source, ageMs, occluded)
     local first = ProjectALife.FirstDays
     if first ~= nil and type(first.noteMark) == "function" then pcall(first.noteMark, x, y, z, radius, kind, source) end
     if not Investigation.enabled then return false end
@@ -182,17 +184,19 @@ function Investigation.note(x, y, z, radius, holdMs, sourceGroup, kind, target, 
         if sourceGroup == nil then sourceGroup = inherited.group end
         if source == nil then source = inherited.source end
     end
-    local firstAtMs = now
+    local observedAt = now - math.max(0, tonumber(ageMs) or 0)
+    local firstAtMs = observedAt
     if inherited ~= nil and kind ~= "contact" and tonumber(inherited.firstAtMs) ~= nil then firstAtMs = inherited.firstAtMs end
     Investigation.sequence = (Investigation.sequence or 0) + 1
     marks[#marks + 1] = { region = region,
         seq = Investigation.sequence,
         kind = kind,
-        atMs = nowMs(),
+        atMs = observedAt,
         firstAtMs = firstAtMs,
+        occluded = occluded,
         x = tonumber(x) or 0, y = tonumber(y) or 0, z = tonumber(z) or 0,
         radiusSquared = (math.max(0, tonumber(radius) or 12) * (kind == "contact" and 1 or Investigation.number("Hearing_RadiusPercent", 100, 25, 200) / 100)) ^ 2,
-        untilMs = nowMs() + (tonumber(holdMs) or 20000),
+        untilMs = observedAt + (tonumber(holdMs) or 20000),
         group = sourceGroup,
 
         consumed = inherited ~= nil and kind ~= "contact" and inherited.consumed or {},

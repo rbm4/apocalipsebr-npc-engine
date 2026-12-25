@@ -3,8 +3,11 @@
 require "ProjectALife/Companions/ALifeCompanionNeeds"
 local Needs = ProjectALife.CompanionNeeds
 local Decisions = require "ProjectALife/Decisions/ALifeDecisionLoop"
+require "ProjectALife/Senses/ALifeStealth"
+local Stealth = ProjectALife.Stealth
 local FireManeuver = require "ProjectALife/Behaviours/ALifeFireManeuver"
 local Scavenging = require "HeadlessNPC/Scavenging"
+local WorldClues = require "HeadlessNPC/WorldClues"
 local Registry = ProjectALife.ActorRegistry
 local Watchdog = ProjectALife.Watchdog
 local Ledger = ProjectALife.ActionLedger
@@ -122,11 +125,13 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         getTimeOfDay = function() return observation.hour end}
     getGameTime = function() return clock end
     local sequence = 0
+    local activeSneakAction
     local function begin(actor, _, target, options)
         if type(target) ~= "table" then return nil, "no_target" end
         options = options or {}
         local pace = options.pace or "walk"
-        if pace == "walk" and data.ProjectALifeSneakWant == true then pace = "sneak" end
+        local quietWalk = pace == "walk" and Stealth.stanceActive(data)
+        if quietWalk then pace = "sneak" end
         local start = options.exact and callbacks.startExact or callbacks.start
         local accepted = start(target.x, target.y, target.z, pace)
         if not accepted then return nil, "headless_route_rejected" end
@@ -147,9 +152,12 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         if action == nil then callbacks.cancel()
         else
             action.target = target
+            activeSneakAction = quietWalk and action or nil
             if callbacks.setPace ~= nil then
                 action.setPace = function(self, nextPace)
-                    return self.status == "running" and callbacks.setPace(nextPace)
+                    if self.status ~= "running" or not callbacks.setPace(nextPace) then return false end
+                    if activeSneakAction == self then activeSneakAction = nil end
+                    return true
                 end
             end
         end
@@ -327,6 +335,16 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
     local function bodyUnavailable(sample)
         return sample == nil or not sample.alive or sample.asleep or sample.onFloor or sample.z ~= z
     end
+    local movementPort = {
+        route = function(goal) return begin(record, shell, goal, {exact=true, timeoutMs=12000}) end,
+        routeBusy = function()
+            return callbacks.status() == "running" or Ledger.activeByActor[uid .. ":" .. record.generation] ~= nil
+        end,
+        cancelRoute = function(action)
+            if action.status == "running" then Ledger.cancelActor(uid, record.generation, "scavenge_interrupted") end
+        end,
+    }
+    local worldClues = WorldClues(movementPort, record, shell)
     local scavenger
     if callbacks.startExact and callbacks.scavengeNeed and callbacks.requestContainer
         and callbacks.containerResult and callbacks.cancelContainer then
@@ -334,15 +352,9 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             request = callbacks.requestContainer,
             result = callbacks.containerResult,
             cancelRequest = callbacks.cancelContainer,
-            route = function(goal)
-                return begin(record, shell, goal, {exact=true, timeoutMs=8000})
-            end,
-            routeBusy = function()
-                return callbacks.status() == "running" or Ledger.activeByActor[uid .. ":" .. record.generation] ~= nil
-            end,
-            cancelRoute = function(action)
-                if action.status == "running" then Ledger.cancelActor(uid, record.generation, "scavenge_interrupted") end
-            end,
+            route = movementPort.route,
+            routeBusy = movementPort.routeBusy,
+            cancelRoute = movementPort.cancelRoute,
         })
     end
     local function liveFreshSample(sample, ageMs)
@@ -685,6 +697,13 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
                 end
             end
             Ledger.tick(1)
+            if activeSneakAction ~= nil then
+                if activeSneakAction.status ~= "running" then
+                    activeSneakAction = nil
+                elseif not Stealth.stanceActive(data) and callbacks.setPace ~= nil then
+                    if activeSneakAction:setPace("walk") then activeSneakAction = nil end
+                end
+            end
             local pendingAction = firearmPending ~= nil and Ledger.get(firearmPending.id) or nil
             if firearmPending ~= nil and (pendingAction == nil or pendingAction.status ~= "running") then
                 cancelFirearmAttempt(firearmPending)
@@ -692,6 +711,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             data.ProjectALifeSneakActive = sample ~= nil and sample.gait == "sneak" or nil
             if sample == nil then
                 if scavenger then scavenger.cancel() end
+                worldClues.stop()
                 firearmAimTarget, firearmBlocked = nil, nil
                 firearmWaitingForSample = false
                 refreshFollow(nil)
@@ -702,6 +722,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             observation.health, observation.endurance, observation.alive = sample.health, sample.endurance, sample.alive
             if bodyUnavailable(sample) then
                 if scavenger then scavenger.cancel() end
+                worldClues.stop()
                 firearmAimTarget, firearmBlocked = nil, nil
                 firearmRefreshBlock = nil
                 firearmWaitingForSample = false
@@ -714,6 +735,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
                 return nil
             end
             needWish = Needs.needWish(needs)
+            worldClues.observe(currentNearbyWorld)
             if sample ~= previous then applyContacts(sample) end
             local latestTarget, targetDistance = nearestFirearmTarget(sample)
             if firearmPending ~= nil and firearmPending.kind == "reload"
@@ -759,12 +781,18 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             end
             local skipDecisionTick = firearmPending ~= nil or meleeActive or firearmPolicyWait
                 or (selfCareActive and selfCareSafe)
+            local need
+            if not skipDecisionTick and selfCareSafe and Decisions.orders[uid] == nil and scavenger then
+                need = callbacks.scavengeNeed(needWish)
+            end
+            if need ~= nil or skipDecisionTick or not selfCareSafe or Decisions.orders[uid] ~= nil then
+                worldClues.stop()
+            end
             if scavenger then
-                local need
-                if not skipDecisionTick and selfCareSafe and Decisions.orders[uid] == nil then
-                    need = callbacks.scavengeNeed(needWish)
-                end
                 skipDecisionTick = scavenger.tick(ms, sample, currentNearbyWorld, need) or skipDecisionTick
+            end
+            if not skipDecisionTick and selfCareSafe and Decisions.orders[uid] == nil and need == nil then
+                skipDecisionTick = worldClues.tick(ms, sample, currentNearbyWorld) or skipDecisionTick
             end
             if not skipDecisionTick then
                 if not sample.complete and threat == nil and followName == nil then return nil end
@@ -778,6 +806,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         requestContainer = callbacks.requestContainer,
         containerResult = callbacks.containerResult,
         close = function()
+            worldClues.stop()
             if scavenger then scavenger.cancel() end
             currentNearbyWorld = nil
             retirePendingFirearm("headless_close")
@@ -799,6 +828,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             end) ~= nil
         end,
         order = function(kind, anchor, untilMs, playerKey)
+            worldClues.stop()
             if scavenger then scavenger.cancel() end
             if kind ~= "resume" then retirePendingFirearm("headless_order_changed") end
             firearmAimTarget = nil
@@ -814,9 +844,11 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         end,
         status = function()
             local state, order = Decisions.states[uid], Decisions.orders[uid]
+            local searches, rooms, sounds = worldClues.status()
             return {active=order and order.kind or "auto", module=state and state.module or "none",
                 kind=state and state.kind or "idle", intent=state and state.intent or "idle",
-                action=state and state.action and state.action.status or "none", needWish=needWish}
+                action=state and state.action and state.action.status or "none", needWish=needWish,
+                clueSearches=searches, clueRooms=rooms, soundLeads=sounds}
         end,
     }
 end

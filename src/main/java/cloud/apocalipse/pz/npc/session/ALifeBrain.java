@@ -2,6 +2,7 @@ package cloud.apocalipse.pz.npc.session;
 
 import cloud.apocalipse.pz.companion.ObservationWire;
 import cloud.apocalipse.pz.companion.NearbyWorldWire;
+import cloud.apocalipse.pz.companion.WorldKnowledgeWire;
 import cloud.apocalipse.pz.companion.ContainerActionWire;
 import cloud.apocalipse.pz.companion.ActionWire;
 import cloud.apocalipse.pz.companion.SelfCareWire;
@@ -970,6 +971,7 @@ final class ALifeBrain implements AutoCloseable {
         view.rawset("sample", Long.toString(sentAt));
         view.rawset("rooms", rooms);
         view.rawset("containers", containers);
+        view.rawset("knowledge", knowledgeTable(world.knowledge()));
         int index = 1;
         for (var room : world.rooms()) {
             var row = lua.table();
@@ -1008,6 +1010,59 @@ final class ALifeBrain implements AutoCloseable {
             containers.rawset((double) index++, row);
         }
         return view;
+    }
+
+    private KahluaTable knowledgeTable(WorldKnowledgeWire.View knowledge) {
+        KahluaTable result = lua.table();
+        KahluaTable buildings = lua.table();
+        KahluaTable squares = lua.table();
+        KahluaTable clues = lua.table();
+        result.rawset("buildings", buildings);
+        result.rawset("squares", squares);
+        result.rawset("clues", clues);
+        int index = 1;
+        for (WorldKnowledgeWire.Building building : knowledge.buildings()) {
+            KahluaTable row = lua.table();
+            KahluaTable goals = lua.table();
+            row.rawset("id", Long.toString(building.id()));
+            row.rawset("revision", Long.toString(building.revision()));
+            row.rawset("minX", (double) building.minX());
+            row.rawset("minY", (double) building.minY());
+            row.rawset("maxX", (double) building.maxX());
+            row.rawset("maxY", (double) building.maxY());
+            row.rawset("goals", goals);
+            int goalIndex = 1;
+            for (WorldKnowledgeWire.Goal goal : building.goals()) {
+                KahluaTable entry = point(goal.x(), goal.y(), goal.z());
+                entry.rawset("roomId", Long.toString(goal.roomId()));
+                goals.rawset((double) goalIndex++, entry);
+            }
+            buildings.rawset((double) index++, row);
+        }
+        index = 1;
+        for (WorldKnowledgeWire.Square square : knowledge.squares()) {
+            KahluaTable row = point(square.x(), square.y(), square.z());
+            row.rawset("id", square.x() + ":" + square.y() + ":" + square.z());
+            row.rawset("revision", Long.toString(square.revision()));
+            row.rawset("roomId", square.roomId() == NearbyWorldWire.NO_ROOM ? null : Long.toString(square.roomId()));
+            row.rawset("buildingId", square.buildingId() == NearbyWorldWire.NO_ROOM
+                    ? null : Long.toString(square.buildingId()));
+            row.rawset("walkable", square.walkable());
+            squares.rawset((double) index++, row);
+        }
+        index = 1;
+        for (WorldKnowledgeWire.Clue clue : knowledge.clues()) {
+            KahluaTable row = point(clue.x(), clue.y(), clue.z());
+            row.rawset("id", Long.toString(clue.eventId()));
+            row.rawset("buildingId", clue.buildingId() == NearbyWorldWire.NO_ROOM
+                    ? null : Long.toString(clue.buildingId()));
+            row.rawset("kind", clue.kind().name().toLowerCase(Locale.ROOT));
+            row.rawset("radius", (double) clue.radius());
+            row.rawset("ageMs", (double) clue.ageMs());
+            row.rawset("occluded", clue.occluded());
+            clues.rawset((double) index++, row);
+        }
+        return result;
     }
 
     private KahluaTable freshNearbyWorld(KahluaTable body, long now) {

@@ -130,6 +130,124 @@ elseif action == "inspect-equip" then
     local owned = fixture.actor:getInventory():getItemWithID(weapon:getID()) == weapon
     print("NPC_FIXTURE_EQUIP_STATE " .. (primary and primary:getID() or 0)
         .. " " .. tostring(owned) .. " " .. tostring(weapon:isRoundChambered()))
+elseif action == "knowledge-sound" then
+    local actor, cell = assert(fixture.actor), getCell()
+    local x, y, z = actor:getXi(), actor:getYi(), actor:getZi()
+    local target
+    for _, step in ipairs({{1,0},{0,1},{-1,0},{0,-1}}) do
+        local previous = actor:getCurrentSquare()
+        for distance = 1, 4 do
+            local square = cell:getGridSquare(x + step[1]*distance, y + step[2]*distance, z)
+            if not square or not square:TreatAsSolidFloor() or square:isSolid() or square:isSolidTrans()
+                    or square:HasStairs() or previous:testCollideAdjacentAdvanced(step[1],step[2],0,false) then break end
+            previous = square
+            if distance == 4 then target = square end
+        end
+        if target then break end
+    end
+    assert(target, "No clear sound investigation approach")
+    local untilMs, nextMs = getTimestampMs() + 8000, 0
+    local function emit()
+        local now = getTimestampMs()
+        if now >= untilMs then Events.OnTick.Remove(emit); return end
+        if now >= nextMs then
+            addSound(nil, target:getX(), target:getY(), z, 12, 20)
+            nextMs = now + 500
+        end
+    end
+    Events.OnTick.Add(emit)
+    emit()
+    print("NPC_FIXTURE_KNOWLEDGE_SOUND " .. target:getX() .. " " .. target:getY())
+elseif action == "knowledge-building" then
+    local actor, cell = assert(fixture.actor), getCell()
+    local x, y, z = actor:getXi(), actor:getYi(), actor:getZi()
+    local target
+    for radius = 0, 4 do
+        for dy = -radius, radius do
+            for dx = -radius, radius do
+                local square = cell:getGridSquare(x+dx,y+dy,z)
+                local room = square and square:getRoomDef()
+                local building = room and room:getBuilding()
+                if building and building:getRooms():size() >= 2
+                        and tostring(LosUtil.lineClear(cell,x,y,z,x+dx,y+dy,z,false)) == "Clear" then
+                    target = square
+                    break
+                end
+            end
+            if target then break end
+        end
+        if target then break end
+    end
+    assert(target, "No visible multi-room building near companion spawn")
+    local object = IsoThumpable.new(cell, target, "camping_01_6", false)
+    target:AddTileObject(object)
+    fixture.knowledgeObject = object
+    print("NPC_FIXTURE_KNOWLEDGE_BUILDING " .. target:getRoomDef():getBuilding():getIDString())
+elseif action == "explore-stage" then
+    local actor, cell = assert(fixture.actor), getCell()
+    local start = assert(actor:getCurrentSquare())
+    local x, y, z = actor:getXi(), actor:getYi(), actor:getZi()
+    local startRoom = start:getRoomDef()
+    local startId = startRoom and startRoom:getIDString() or "-1"
+    local queue, seen, head = {start}, {[x .. ":" .. y]=true}, 1
+    local destination
+    local function walkable(square)
+        return square and square:TreatAsSolidFloor() and not square:isSolid()
+            and not square:isSolidTrans() and not square:HasStairs()
+    end
+    while head <= #queue do
+        local square = queue[head]
+        head = head + 1
+        local sx, sy = square:getX(), square:getY()
+        local room = square:getRoomDef()
+        local sight = tostring(LosUtil.lineClear(cell, x, y, z, sx, sy, z, false))
+        if room and room:getIDString() ~= startId and (sight == "Blocked" or sight == "ClearThroughClosedDoor")
+                and math.abs(sx-x) + math.abs(sy-y) >= 3 then
+            destination = square
+            break
+        end
+        for _, step in ipairs({{1,0},{-1,0},{0,1},{0,-1}}) do
+            local nx, ny = sx + step[1], sy + step[2]
+            local key = nx .. ":" .. ny
+            if not seen[key] and math.abs(nx-x) <= 14 and math.abs(ny-y) <= 14 then
+                local nextSquare = cell:getGridSquare(nx, ny, z)
+                if walkable(nextSquare) then
+                    local blocked = square:testCollideAdjacentAdvanced(step[1], step[2], 0, false)
+                    local door = square:getDoorTo(nextSquare)
+                    if not blocked or (door and instanceof(door, "IsoDoor") and not door:isBarricaded()) then
+                        seen[key] = true
+                        queue[#queue + 1] = nextSquare
+                    end
+                end
+            end
+        end
+    end
+    assert(destination, "No reachable hidden room near the companion spawn")
+    local function placeContainer(square)
+        local object = IsoObject.new(square, "camping_01_6", "NPC Exploration Fixture")
+        local container = ItemContainer.new("npc_exploration_fixture", square, object)
+        container:setExplored(true)
+        object:setContainer(container)
+        square:AddTileObject(object)
+        return container
+    end
+    fixture.exploreLocal = placeContainer(start)
+    assert(fixture.exploreLocal:AddItem("Base.Pencil"))
+    fixture.worldContainer = placeContainer(destination)
+    fixture.exploreStartRoom = startId
+    fixture.exploreRoom = destination:getRoomDef():getIDString()
+    print("NPC_FIXTURE_EXPLORE_READY " .. startId .. " " .. fixture.exploreRoom .. " " .. x .. " " .. y)
+elseif action == "explore-state" then
+    local actor, container = fixture.actor, fixture.worldContainer
+    local item = assert(fixture.exploreSupply)
+    local square = container:getSourceGrid()
+    print("NPC_FIXTURE_EXPLORE_STATE " .. fixture.exploreStartRoom .. " " .. fixture.exploreRoom
+        .. " " .. tostring(container:getItemWithID(item:getID()) == nil)
+        .. " " .. (square:getRoomDef() and square:getRoomDef():getIDString() or "-1")
+        .. " " .. actor:getXi() .. " " .. actor:getYi())
+elseif action == "explore-stock" then
+    fixture.exploreSupply = assert(fixture.worldContainer:AddItem("Base.Bandage"))
+    print("NPC_FIXTURE_EXPLORE_STOCKED " .. fixture.exploreSupply:getID())
 elseif action == "world-stage" or action == "world-stage-unopened" or action == "world-stage-scavenge" then
     local actor, cell = assert(fixture.actor), getCell()
     local x, y, z = actor:getXi(), actor:getYi(), actor:getZi()

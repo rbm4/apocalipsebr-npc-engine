@@ -793,6 +793,93 @@ class CompanionServerIT {
         }
     }
 
+    @Test
+    void bundledALifeExploresAnotherRoomAndTakesNeededSupplies() throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = awaitIngress(server);
+             var host = actionHost("alife-room-exploration")) {
+            bindHeldActor(server, host);
+            String[] stage = action(server, "explore-stage", "EXPLORE_READY").split(" ");
+            assertNotEquals(stage[0], stage[1], "Supplies must be in a different room");
+            action(server, "explore-stock", "EXPLORE_STOCKED");
+            action(server, "scavenge-wound", "SCAVENGE_WOUNDED");
+            Path trace = run.resolve("alife-room-exploration.log");
+            long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+            while (!hasObservedWound(trace) && System.nanoTime() < deadline) Thread.sleep(100);
+            assertTrue(hasObservedWound(trace), "The host must observe the need before exploration");
+            order(host, "resume", 1);
+            host.await("NPC_EVENT ALIFE_CONTAINER_RESULT TAKE 1 APPLIED", SESSION);
+            host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT BANDAGE 1 COMPLETED", SESSION);
+            String[] state = action(server, "explore-state", "EXPLORE_STATE").split(" ");
+            assertEquals("true", state[2], "The original supply must leave its source");
+            assertEquals(stage[1], state[3], "The source must remain in the destination room");
+            assertTrue(!stage[2].equals(state[4]) || !stage[3].equals(state[5]),
+                    "The companion must move from its starting square");
+            assertEquals(1, countEvents("alife-room-exploration", "NPC_EVENT ALIFE_CONTAINER_RESULT TAKE "));
+            assertHealthyALife(host);
+            finishActionServer(server);
+        }
+    }
+
+    @Test
+    void bundledALifeInvestigatesNativeWorldSound() throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = awaitIngress(server);
+             var host = actionHost("alife-sound-clue")) {
+            bindHeldActor(server, host);
+            action(server, "knowledge-sound", "KNOWLEDGE_SOUND");
+            awaitKnowledgeStatus(host, "alife-sound-clue", line -> line.contains("kind=sound"));
+            order(host, "resume", 1);
+            awaitKnowledgeStatus(host, "alife-sound-clue", line ->
+                    line.contains("soundLeads=") && Double.parseDouble(field(line, "soundLeads")) >= 1);
+            host.await("NPC_EVENT ALIFE_MOVE_STARTED", SESSION);
+            assertHealthyALife(host);
+            finishActionServer(server);
+        }
+    }
+
+    @Test
+    void bundledALifeSearchesRoomsOfAnObservedBuilding() throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = awaitIngress(server);
+             var host = actionHost("alife-building-clue")) {
+            bindHeldActor(server, host);
+            String building = action(server, "knowledge-building", "KNOWLEDGE_BUILDING");
+            awaitKnowledgeStatus(host, "alife-building-clue",
+                    line -> line.contains("ALIFE_WORLD_BUILDING id=" + building + " "));
+            order(host, "resume", 1);
+            awaitKnowledgeStatus(host, "alife-building-clue", line ->
+                    line.contains("clueSearches=") && Double.parseDouble(field(line, "clueSearches")) >= 1
+                            && Double.parseDouble(field(line, "clueRooms")) >= 2);
+            assertHealthyALife(host);
+            finishActionServer(server);
+        }
+    }
+
+    private void awaitKnowledgeStatus(Child host, String log, java.util.function.Predicate<String> expected)
+            throws Exception {
+        String marker = "NPC_EVENT ALIFE_CONTROL_STATUS ";
+        long deadline = System.nanoTime() + Duration.ofSeconds(75).toNanos();
+        while (System.nanoTime() < deadline) {
+            int before = Math.toIntExact(countEvents(log, marker));
+            host.command("status");
+            host.awaitCount(marker, before + 1, SESSION);
+            String status = host.awaitEventLine(marker, SESSION);
+            if (expected.test(status)) {
+                return;
+            }
+            // World details are emitted immediately after the status line.
+            List<String> lines = Files.readAllLines(run.resolve(log + ".log"));
+            for (int index = Math.max(0, lines.size() - 100); index < lines.size(); index++) {
+                if (expected.test(lines.get(index))) {
+                    return;
+                }
+            }
+            Thread.sleep(250);
+        }
+        fail("A-Life did not report the expected world knowledge state");
+    }
+
     private String awaitContainerStatus(Child host, String items, String previousSample) throws Exception {
         return awaitContainerStatus(host, line -> line.endsWith(" items=" + items)
                 && !field(line, "sample").equals(previousSample));

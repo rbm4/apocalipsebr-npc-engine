@@ -744,7 +744,7 @@ function Combat.kitePoint(shell, target, step)
     return nil
 end
 
-function Combat.backStepPoint(shell, target, step)
+function Combat.backStepPoint(shell, target, step, routeClear)
     local sx, sy, sz = Combat.xyzOf(shell)
     local tx, ty = Combat.xyOf(target)
     if sx == nil or tx == nil then return nil end
@@ -752,7 +752,12 @@ function Combat.backStepPoint(shell, target, step)
     local length = math.sqrt(dx * dx + dy * dy)
     if length < 0.05 then return nil end
     local x, y = sx + dx / length * step, sy + dy / length * step
-    if math.floor(x) ~= math.floor(sx) or math.floor(y) ~= math.floor(sy) then
+    if routeClear ~= nil then
+        local tx, ty = math.floor(x), math.floor(y)
+        if tx == math.floor(sx) and ty == math.floor(sy) then return nil end
+        x, y = tx + .5, ty + .5
+        if not routeClear(sx, sy, sz, x, y, sz) then return nil end
+    elseif math.floor(x) ~= math.floor(sx) or math.floor(y) ~= math.floor(sy) then
         local here = Combat.squareAt(sx, sy, sz)
         local there = Combat.squareAt(x, y, sz)
         if here == nil or there == nil then return nil end
@@ -2048,6 +2053,27 @@ function Combat.pressLeadPoint(aim, target, inReach)
     if inReach == true then return { x = tx, y = ty, z = tz } end
     local lead = (tonumber(Combat.settings.pressLeadMs) or 500) / 1000
     return { x = tx + (tonumber(aim.pressVX) or 0) * lead, y = ty + (tonumber(aim.pressVY) or 0) * lead, z = tz }
+end
+
+-- The detached shell takes native tile routes, then strikes from a stationary tile.
+function Combat.meleeApproachTile(shell, target, routeClear)
+    local point = Combat.pressLeadPoint({}, target, false)
+    local x, y, z = Combat.xyzOf(shell)
+    if point == nil or x == nil or z ~= point.z then return nil end
+    local tx, ty = math.floor(point.x), math.floor(point.y)
+    local best, cost
+    for cx = tx - 1, tx + 1 do
+        for cy = ty - 1, ty + 1 do
+            local px, py = cx + .5, cy + .5
+            local distance = (px - point.x)^2 + (py - point.y)^2
+            local travel = (px - x)^2 + (py - y)^2
+            if (cx ~= tx or cy ~= ty) and distance <= 1 and travel > .04
+                    and (cost == nil or travel < cost) and routeClear(x, y, z, px, py, z) then
+                best, cost = {x=px, y=py, z=z}, travel
+            end
+        end
+    end
+    return best
 end
 
 function Combat.walkableSquare(shell, x, y, z)

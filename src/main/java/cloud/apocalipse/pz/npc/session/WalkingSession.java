@@ -60,9 +60,9 @@ final class WalkingSession implements AutoCloseable {
     private float acknowledgedX, acknowledgedY, publishedX, publishedY;
     private float cornerX, cornerY;
     private boolean awaitingCorner, nativeStrideReported;
-    private static final double COMPANION_LEAD = 0.65;
+    // Keep coalesced straight samples within one tile of the last acknowledgment.
+    private static final double COMPANION_LEAD = 0.99;
     private Wire.Gait companionGait = Wire.Gait.WALK;
-    private static final long PUBLICATION_NANOS = 100_000_000L;
     private HumanStairGeometry stairFlight;
     private PathTarget floorGoal;
     private boolean stairAscending, onStairs;
@@ -101,6 +101,21 @@ final class WalkingSession implements AutoCloseable {
         floorGoalZ = z;
         floorGait = gait;
         return true;
+    }
+
+    java.util.List<PathTarget> downstairsLandings() {
+        var candidates = new java.util.ArrayList<PathTarget>();
+        int lower = actor.getZi() - 1;
+        int cx = actor.getXi(), cy = actor.getYi();
+        for (int sx = cx - 12; sx <= cx + 12; sx++) {
+            for (int sy = cy - 12; sy <= cy + 12; sy++) {
+                var flight = HumanStairGeometry.atTop(cell, cell.getGridSquare(sx, sy, lower));
+                if (flight == null) continue;
+                int x = flight.squareX(0), y = flight.squareY(0);
+                if (walkable(cell.getGridSquare(x, y, lower))) candidates.add(new PathTarget(x, y));
+            }
+        }
+        return candidates;
     }
 
     private int floorGoalZ;
@@ -557,7 +572,7 @@ final class WalkingSession implements AutoCloseable {
     private void publishCompanionProgress(MovementTransport transport, long now, boolean force, float speed) throws IOException {
         if (speed > 0) lastCompanionSpeed = speed;
         if (publishedX == actor.getX() && publishedY == actor.getY()) return;
-        if (!force && now - lastPublication < PUBLICATION_NANOS) return;
+        if (!force && now - lastPublication < TICK) return;
         int units = companionPredictionUnits(lastCompanionSpeed);
         sendPrediction(transport, true, lastCompanionSpeed, units);
         publishedX = actor.getX();

@@ -776,6 +776,56 @@ class CompanionServerIT {
     }
 
     @Test
+    void bundledALifeSwitchesShovesRetargetsAndRetreats() throws Exception {
+        prepareActionFixture();
+        String name = "alife-advanced-melee";
+        try (var server = actionServer("server"); var ingress = awaitIngress(server);
+             var host = actionHost(name)) {
+            String actor = bindHeldActor(server, host);
+            action(server, "equip loaded", "FIREARM_READY");
+            String first = action(server, "advanced-melee-stage", "ADVANCED_READY");
+            order(host, "resume", 1);
+
+            server.await("NPC_COMPANION_MELEE_PICKUP actor=" + actor + " item=Base.Crowbar", SESSION);
+            host.await("NPC_EVENT ALIFE_OUTDOOR_RESULT melee_equip equipped actor=" + actor, SESSION);
+            server.await("NPC_FIXTURE_ADVANCED_SWITCH Base.Crowbar", SESSION);
+            String shove = host.awaitEventLine("NPC_EVENT ALIFE_SHOVE_ACCEPTED ", SESSION);
+            assertTrue(shove.endsWith("target=" + first), shove);
+            String stagger = server.awaitEventLine("NPC_FIXTURE_ADVANCED_STAGGER " + first + " ", SESSION);
+            assertEquals(10.0, Double.parseDouble(stagger.split(" ")[3]), .001,
+                    "A shove must stagger the native zombie without reducing its health");
+            String footwork = "NPC_EVENT ALIFE_STATE combat melee_footwork actor=" + actor;
+            host.await(footwork, SESSION);
+            String[] replacement = server.awaitEventLine("NPC_FIXTURE_ADVANCED_REPLACEMENT ", SESSION).split(" ");
+            String second = replacement[2];
+            assertNotEquals(first, second);
+            assertTrue(Double.parseDouble(replacement[3]) >= .65,
+                    "The native actor must step back before the replacement joins");
+
+            String retarget = "NPC_EVENT ALIFE_MELEE_RETARGET " + first + " " + second;
+            host.await(retarget, SESSION);
+            var trace = run.resolve(name + ".log");
+            var duel = awaitRosterTrace(trace, lines -> lines.stream().anyMatch(line ->
+                    line.startsWith("NPC_EVENT ALIFE_MELEE_ACCEPTED ") && line.endsWith("target=" + second)),
+                    "the server to accept a strike against the replacement");
+            assertTrue(duel.indexOf(shove) < duel.indexOf(footwork) && duel.indexOf(footwork) < duel.indexOf(retarget),
+                    "Shove, footwork and retarget must occur in order");
+
+            int crowdStart = duel.size();
+            String[] crowd = action(server, "advanced-melee-crowd", "ADVANCED_CROWD").split(" ");
+            for (String zombie : crowd) host.await("NPC_EVENT ALIFE_CONTACT " + zombie + " ", SESSION);
+            String retreat = "NPC_EVENT ALIFE_STATE retreat retreat actor=" + actor;
+            awaitRosterTrace(trace, lines -> {
+                if (lines.size() <= crowdStart) return false;
+                int nextRetreat = lines.subList(crowdStart, lines.size()).indexOf(retreat);
+                return nextRetreat >= 0 && movingAfter(lines, actor, crowdStart + nextRetreat);
+            }, "the companion to retreat with server-accepted movement after the crowd arrives");
+            assertHealthyALife(host);
+            finishActionServer(server);
+        }
+    }
+
+    @Test
     void bundledALifeSettlesFirearmResultsReloadAndAimCleanup() throws Exception {
         prepareActionFixture();
         try (var server = actionServer("server"); var ingress = stationaryActionIngress(server);
@@ -884,6 +934,67 @@ class CompanionServerIT {
     private Child actionServer(String name) throws Exception {
         actionServerLog = name;
         return server(name, firstKey, secondKey, "11423,6874,0", "11370,6874,0");
+    }
+
+    @Test
+    void bundledALifeDrivesAndExitsWithTwoSlotsOnOneConnection() throws Exception {
+        companionSlots = 2;
+        prepareActionFixture();
+        String name = "alife-vehicle";
+        try (var server = server("server", firstKey, secondKey, "11415,6878,0", "11416,6876,0");
+             var ingress = awaitIngress(server); var host = actionHost(name)) {
+            actionServerLog = "server";
+            host.await("NPC_EVENT COMPANION_ROSTER_READY 2", SESSION);
+            var trace = run.resolve(name + ".log");
+            var actors = Files.readAllLines(trace).stream().filter(line -> line.startsWith(ACTOR_ADMITTED))
+                    .map(line -> line.substring(ACTOR_ADMITTED.length()).split(" ")).toList();
+            assertEquals(2, actors.size());
+            var driver = actors.get(0);
+            var passenger = actors.get(1);
+            assertEquals("slot=0", driver[5]);
+            assertEquals("slot=1", passenger[5]);
+            assertNotEquals(driver[0], passenger[0]);
+
+            host.command("slot 0 hold");
+            host.command("slot 1 hold");
+            host.await("NPC_EVENT ALIFE_STATE idle hold_position actor=" + driver[0], SESSION);
+            host.await("NPC_EVENT ALIFE_STATE idle hold_position actor=" + passenger[0], SESSION);
+            String[] route = action(server, "vehicle-setup " + vehicleFixtureActor(driver) + " "
+                    + vehicleFixtureActor(passenger), "VEHICLE_READY").split(" ");
+
+            vehicleRoutine(host, 0, driver[0], "vehicle_enter", route[0], "boarded");
+            vehicleRoutine(host, 1, passenger[0], "vehicle_passenger", route[0], "boarded");
+            String boarded = action(server, "vehicle-state BOARDED", "VEHICLE_BOARDED");
+            assertTrue(boarded.startsWith("true true false false "), boarded);
+
+            vehicleRoutine(host, 1, passenger[0], "vehicle_drive", route[1], "failed");
+            vehicleRoutine(host, 0, driver[0], "vehicle_drive", route[1], "arrived");
+            String[] stopped = action(server, "vehicle-state STOPPED", "VEHICLE_STOPPED").split(" ");
+            assertEquals(List.of("true", "true", "false", "false"), List.of(stopped).subList(0, 4));
+            assertTrue(Double.parseDouble(stopped[4]) >= 3, "The native vehicle must travel at least three tiles");
+            assertTrue(Double.parseDouble(stopped[5]) < 1, "The vehicle must stop before exit");
+            assertEquals("true", stopped[6], "Both bodies must have moved with the car");
+
+            vehicleRoutine(host, 0, driver[0], "vehicle_exit", stopped[7], "exited");
+            vehicleRoutine(host, 1, passenger[0], "vehicle_exit", stopped[7], "exited");
+            String exited = action(server, "vehicle-state EXITED", "VEHICLE_EXITED");
+            assertTrue(exited.startsWith("false false true true "), exited);
+            assertEquals(2, countEvents(name, ACTOR_ADMITTED));
+            assertHealthyALife(host);
+            host.abort();
+            server.awaitCount("NPC_COMPANION_ACTOR_RELEASED ", 2, SESSION);
+            finishActionServer(server);
+        }
+    }
+
+    private static String vehicleFixtureActor(String[] admission) {
+        return String.join(" ", admission[0], admission[2], admission[3], admission[4]);
+    }
+
+    private static void vehicleRoutine(Child host, int slot, String actor, String routine, String anchor, String result)
+            throws Exception {
+        host.command("slot " + slot + " routine " + routine + " " + anchor);
+        host.await("NPC_EVENT ALIFE_OUTDOOR_RESULT " + routine + " " + result + " actor=" + actor, SESSION);
     }
 
     @Test
@@ -1071,6 +1182,72 @@ class CompanionServerIT {
         verifyScavengedSupply(false);
     }
 
+    @Test
+    void bundledALifeScavengesEatsAndReturnsToConfiguredHaven() throws Exception {
+        prepareActionFixture();
+        String name = "alife-autonomous-haven";
+        try (var server = actionServer("server"); var ingress = awaitIngress(server)) {
+            ingress.recordNeeds();
+            try (var host = actionHost(name)) {
+                String id = bindHeldActor(server, host);
+                String anchor = action(server, "world-stage-autonomous-food", "AUTONOMOUS_HAVEN");
+                host.command("haven " + anchor);
+                order(host, "haven " + anchor, "haven", 1);
+                action(server, "scavenge-stock food", "SCAVENGE_STOCKED");
+                action(server, "scavenge-owned-water", "SCAVENGE_STOCKED");
+                action(server, "advance 7", "CLOCK_ADVANCED");
+                host.await("NPC_EVENT ALIFE_SELF_CARE_RESULT DRINK 1 COMPLETED", SESSION);
+                action(server, "advance 5", "CLOCK_ADVANCED");
+                awaitScavengeWish(host, name, "food");
+                var hungry = ingress.latestNeeds();
+                assertNotNull(hungry);
+                assertTrue(hungry.hunger() >= 55, "The server must report hunger before the supply trip");
+                assertEquals("1 0 -1", action(server, "scavenge-supply-state", "SCAVENGE_SUPPLY"));
+
+                order(host, "resume", 1);
+                String take = "NPC_EVENT ALIFE_CONTAINER_RESULT TAKE 1 APPLIED";
+                String ate = "NPC_EVENT ALIFE_SELF_CARE_RESULT EAT 2 COMPLETED";
+                String returning = "NPC_EVENT ALIFE_STATE movement activity_haven actor=" + id;
+                String arrived = "NPC_EVENT ALIFE_STATE idle haven_arrived actor=" + id;
+                String idle = "NPC_EVENT ALIFE_STATE idle haven_idle actor=" + id;
+                String takenEvent = host.awaitEventLine(take, SESSION);
+                host.await(ate, SESSION);
+                host.await(returning, SESSION);
+                host.await(arrived, SESSION);
+                host.await(idle, SESSION);
+
+                var healthy = ingress.latestNeeds();
+                assertNotNull(healthy);
+                assertTrue(healthy.hunger() < 55 && healthy.hunger() < hungry.hunger(),
+                        "The server must report relief before the companion settles at the haven");
+                var trace = Files.readAllLines(run.resolve(name + ".log"));
+                int tookAt = trace.indexOf(takenEvent), ateAt = trace.indexOf(ate);
+                int returnAt = trace.indexOf(returning), arrivalAt = trace.indexOf(arrived);
+                int idleAt = trace.indexOf(idle);
+                assertTrue(tookAt >= 0 && tookAt < ateAt && ateAt < returnAt && returnAt < arrivalAt && arrivalAt < idleAt,
+                        "Expected one food transfer, then eating, return, arrival and haven idle in order");
+                var returnLeg = trace.subList(returnAt, arrivalAt);
+                assertTrue(movingAfter(returnLeg, id, 0), "The server must accept movement on the return leg");
+                var position = lastRosterPosition(returnLeg, id);
+                var fields = anchor.split(",");
+                assertNotNull(position);
+                assertEquals(Integer.parseInt(fields[2]), position.z());
+                assertTrue(position.distance(new RosterPosition(Integer.parseInt(fields[0]) + .5,
+                        Integer.parseInt(fields[1]) + .5, Integer.parseInt(fields[2]), 0)) <= 2.5,
+                        "The accepted return position must be inside the haven radius");
+                assertEquals("0 0 -1", action(server, "scavenge-supply-state consumed", "SCAVENGE_SUPPLY_CONSUMED"));
+                assertEquals(1, countEvents(name, "NPC_EVENT ALIFE_CONTAINER_RESULT TAKE "));
+
+                long startedRoutes = countEvents(name, "NPC_EVENT ALIFE_MOVE_STARTED ");
+                Thread.sleep(2500);
+                assertEquals(startedRoutes, countEvents(name, "NPC_EVENT ALIFE_MOVE_STARTED "),
+                        "The companion must stay idle across a haven evaluation interval");
+                assertHealthyALife(host);
+                finishActionServer(server);
+            }
+        }
+    }
+
     private void verifyScavengedSupply(boolean water) throws Exception {
         prepareActionFixture();
         try (var server = actionServer("server"); var ingress = awaitIngress(server);
@@ -1085,7 +1262,7 @@ class CompanionServerIT {
                 action(server, "advance 5", "CLOCK_ADVANCED");
             }
             String wish = water ? "drink" : "food";
-            awaitScavengeWish(host, wish);
+            awaitScavengeWish(host, "alife-scavenge-supply", wish);
             assertEquals(water ? "1 0 0.75" : "1 0 -1", action(server, "scavenge-supply-state", "SCAVENGE_SUPPLY"));
             order(host, "resume", 1);
             host.await("NPC_EVENT ALIFE_CONTAINER_RESULT TAKE 1 APPLIED", SESSION);
@@ -1097,14 +1274,14 @@ class CompanionServerIT {
         }
     }
 
-    private void awaitScavengeWish(Child host, String wish) throws Exception {
+    private void awaitScavengeWish(Child host, String name, String wish) throws Exception {
         String marker = "NPC_EVENT ALIFE_CONTROL_STATUS ";
         long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
         while (System.nanoTime() < deadline) {
-            int before = Math.toIntExact(countEvents("alife-scavenge-supply", marker));
+            int before = Math.toIntExact(countEvents(name, marker));
             host.command("status");
             host.awaitCount(marker, before + 1, SESSION);
-            if (host.awaitEventLine(marker, SESSION).endsWith(" need=" + wish)) return;
+            if (host.awaitEventLine(marker, SESSION).contains(" need=" + wish + " ")) return;
             Thread.sleep(100);
         }
         fail("A-Life did not observe the " + wish + " need");
@@ -1223,10 +1400,14 @@ class CompanionServerIT {
     }
 
     private static void order(Child host, String order, int occurrence) throws Exception {
+        order(host, order, order, occurrence);
+    }
+
+    private static void order(Child host, String command, String eventOrder, int occurrence) throws Exception {
         String generation = host.awaitEventLine("NPC_EVENT ALIFE_CONTROL_READY ", SESSION)
                 .substring("NPC_EVENT ALIFE_CONTROL_READY ".length());
-        host.command(order);
-        host.awaitCount("NPC_EVENT ALIFE_CONTROL_APPLIED " + generation + " " + order, occurrence, SESSION);
+        host.command(command);
+        host.awaitCount("NPC_EVENT ALIFE_CONTROL_APPLIED " + generation + " " + eventOrder, occurrence, SESSION);
     }
 
     private String action(Child server, String command, String event) throws Exception {

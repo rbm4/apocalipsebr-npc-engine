@@ -2,6 +2,7 @@ package cloud.apocalipse.pz.npc.integration;
 
 import cloud.apocalipse.pz.companion.Wire;
 import cloud.apocalipse.pz.companion.ObservationWire;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -30,6 +31,8 @@ final class CompanionTestIngress implements AutoCloseable {
     private final AtomicBoolean blockMovement = new AtomicBoolean();
     private final AtomicInteger blockedActor = new AtomicInteger(-1);
     private volatile boolean selectiveMovementBlock;
+    private volatile boolean recordNeeds;
+    private volatile ObservationWire.Needs latestNeeds;
     private final AtomicBoolean withholdFirearm = new AtomicBoolean();
     private final CountDownLatch withheldEquipmentSamples = new CountDownLatch(2);
 
@@ -55,6 +58,10 @@ final class CompanionTestIngress implements AutoCloseable {
     void blockMovementFor(short actorId) { blockedActor.set(actorId); }
 
     void releaseMovementBlock() { blockedActor.set(-1); }
+
+    void recordNeeds() { recordNeeds = true; }
+
+    ObservationWire.Needs latestNeeds() { return latestNeeds; }
 
     void withholdFirearm(boolean withheld) { withholdFirearm.set(withheld); }
 
@@ -87,7 +94,7 @@ final class CompanionTestIngress implements AutoCloseable {
             backend.setSoTimeout(25_000);
             boolean interrupt = interruptDownload.getAndSet(false);
             Thread.ofPlatform().daemon().name("fixture-ingress-request").start(() -> forwardRequests(client, backend, interrupt));
-            if (withholdFirearm.get()) forwardObservations(backend, client);
+            if (withholdFirearm.get() || recordNeeds) forwardObservations(backend, client);
             else backend.getInputStream().transferTo(client.getOutputStream());
         } catch (IOException disconnected) {
             // Authentication rejection and peer shutdown are part of the fixture.
@@ -102,9 +109,14 @@ final class CompanionTestIngress implements AutoCloseable {
         var output = new DataOutputStream(client.getOutputStream());
         while (true) {
             var frame = Wire.readHeader(input);
-            var payload = Wire.payload(input, frame);
-            if (withholdFirearm.get() && frame.kind() == Wire.Kind.OBSERVE_RESULT) {
-                var view = ObservationWire.Exchange.read(payload);
+            var payload = Wire.payload(input, frame).readAllBytes();
+            if (frame.kind() == Wire.Kind.OBSERVE_RESULT) {
+                var view = ObservationWire.Exchange.read(new DataInputStream(new ByteArrayInputStream(payload)));
+                if (recordNeeds && view.needs() != null) latestNeeds = view.needs();
+                if (!withholdFirearm.get()) {
+                    Wire.send(output, frame.kind(), frame.generation(), frame.request(), payload);
+                    continue;
+                }
                 var visible = new ObservationWire.Exchange(view.zombies(), view.snapshot(), view.needs(),
                         view.selfCare(), view.meleeEquipment(), null, view.equipCandidate(), view.nearbyWorld());
                 var bytes = new ByteArrayOutputStream();
@@ -112,7 +124,7 @@ final class CompanionTestIngress implements AutoCloseable {
                 Wire.send(output, frame.kind(), frame.generation(), frame.request(), bytes.toByteArray());
                 if (view.firearmEquipment() != null) withheldEquipmentSamples.countDown();
             } else {
-                Wire.send(output, frame.kind(), frame.generation(), frame.request(), payload.readAllBytes());
+                Wire.send(output, frame.kind(), frame.generation(), frame.request(), payload);
             }
         }
     }

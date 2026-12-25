@@ -7,8 +7,10 @@ local Leader = ProjectALife.ModuleLeader
 require "ProjectALife/Senses/ALifeStealth"
 local Stealth = ProjectALife.Stealth
 local FireManeuver = require "ProjectALife/Behaviours/ALifeFireManeuver"
+local FloorSeek = require "ProjectALife/Combat/ALifeFloorSeek"
 local Scavenging = require "HeadlessNPC/Scavenging"
 local WorldClues = require "HeadlessNPC/WorldClues"
+local MeleeEngagement = require "HeadlessNPC/MeleeEngagement"
 local Registry = ProjectALife.ActorRegistry
 local Watchdog = ProjectALife.Watchdog
 local Ledger = ProjectALife.ActionLedger
@@ -30,6 +32,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
     local social
     local currentNearbyWorld
     local routine, routineResult, routineSequence = nil, nil, 0
+    local configuredHaven, supplyTrip
     local observation = {x = x, y = y, z = z, health = 1, endurance = 1, now = 0,
         worldHours = worldHours or 0, month = month, nights = nights or 0, hour = hour or 0, alive = true}
     local threat, contacts = nil, {}
@@ -379,10 +382,71 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
             if action.status == "running" then Ledger.cancelActor(uid, record.generation, "scavenge_interrupted") end
         end,
     }
+    local melee = MeleeEngagement({
+        strike=callbacks.melee,
+        shove=callbacks.shove,
+        retarget=callbacks.meleeRetarget,
+        equip=callbacks.outdoor,
+        cancelEquip=callbacks.cancelOutdoor or function() end,
+        sight=callbacks.tacticalSight,
+        approachClear=callbacks.tacticalRoute,
+        route=movementPort.route,
+        routeBusy=movementPort.routeBusy,
+        cancelRoute=movementPort.cancelRoute,
+        stopMovement=function()
+            Ledger.cancelActor(uid, record.generation, "melee_engagement")
+            Decisions.states[uid] = nil
+            if callbacks.status() == "running" then callbacks.cancel() end
+        end,
+    }, shell)
     local worldClues = WorldClues(movementPort, record, shell)
     local scavenger
+    local descent, descentFloor, descentAt, descentObservedBy
 
-    local function setRoutine(id, anchor, result)
+    local function stopDescent()
+        if descent ~= nil then movementPort.cancelRoute(descent) end
+        descent, descentObservedBy = nil, nil
+    end
+
+    local function exploreDownstairs(ms, sample)
+        if descent ~= nil then
+            if descent.status == "running" then return true end
+            if descent.status == "complete" then
+                if sample.z == descent.target.z then
+                    local current = Registry.peek(uid)
+                    Registry.updateTransient(uid, current.revision, function(actor)
+                        actor.memory.home = {x=sample.x, y=sample.y, z=sample.z}
+                        actor.memory.travelLeg = nil
+                    end, true)
+                else
+                    descentObservedBy = descentObservedBy or ms + 1500
+                    if ms < descentObservedBy then return true end
+                end
+            end
+            descent, descentObservedBy = nil, nil
+        end
+        if callbacks.downstairsLandings == nil or sample.z <= 0 or sample.z ~= math.floor(sample.z) then return false end
+        if descentFloor ~= sample.z then
+            descentFloor, descentAt = sample.z, ms + 8000
+        end
+        if ms < descentAt or movementPort.routeBusy() then return false end
+        descentAt = ms + 30000
+        local candidates = callbacks.downstairsLandings()
+        for _ = 1, math.min(4, #candidates) do
+            local goal = FloorSeek.closestPoint(candidates, sample.x, sample.y)
+            descent = begin(record, shell, goal, {exact=true, timeoutMs=25000})
+            if descent ~= nil then return true end
+            for index, point in ipairs(candidates) do
+                if point == goal then
+                    table.remove(candidates, index)
+                    break
+                end
+            end
+        end
+        return false
+    end
+
+    local function setRoutine(id, anchor, result, automatic)
         local fresh = Registry.peek(uid)
         routineSequence = routineSequence + 1
         local seq = routineSequence
@@ -393,13 +457,16 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
             actor.memory.havenVisit = nil
         end, true) then return false end
         if callbacks.cancelOutdoor ~= nil then callbacks.cancelOutdoor() end
-        routine = id ~= nil and {id=id, anchor=anchor, seq=seq} or nil
+        routine = id ~= nil and {id=id, anchor=anchor, seq=seq, automatic=automatic} or nil
         routineResult = result
         return true
     end
 
+    local CarBrain = require "ProjectALife/Driving/ALifeCarBrain"
+
     local function pauseRoutine()
-        if routine ~= nil and (routine.id == "fish" or routine.id == "hunt" or routine.id == "fortify") then
+        if routine ~= nil and (routine.id == "fish" or routine.id == "hunt" or routine.id == "fortify"
+                or CarBrain.detachedOperation(routine.id)) then
             setRoutine(nil, nil, "interrupted")
         end
         local state = Decisions.states[uid]
@@ -409,6 +476,28 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
         end
         Decisions.states[uid] = nil
     end
+    local function selectSupplyRoutine(sample, needs, need, ready)
+        if routine ~= nil and not routine.automatic then return end
+        if configuredHaven == nil or sample.z ~= configuredHaven.z then return end
+        if not ready or Decisions.orders[uid] ~= nil then
+            if routine ~= nil then pauseRoutine() end
+            return
+        end
+        if need == "eat" or need == "drink" then supplyTrip = true end
+        if not supplyTrip or needs == nil then return end
+
+        local supplied = needs.hunger < Needs.NEEDS.eatAt and needs.thirst < Needs.NEEDS.drinkAt
+        if not supplied or need ~= nil then
+            if routine ~= nil then
+                pauseRoutine()
+                setRoutine(nil, nil, "resupply_needed")
+            end
+        elseif routine == nil then
+            Decisions.clearDirectOrder(uid, record.generation)
+            setRoutine("return_base", configuredHaven, nil, true)
+        end
+    end
+
     if callbacks.startExact and callbacks.scavengeNeed and callbacks.requestContainer
         and callbacks.containerResult and callbacks.cancelContainer then
         scavenger = Scavenging({
@@ -786,6 +875,8 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
             end
             data.ProjectALifeSneakActive = sample ~= nil and sample.gait == "sneak" or nil
             if sample == nil then
+                melee.stop(ms)
+                stopDescent()
                 pauseRoutine()
                 if scavenger then scavenger.cancel() end
                 worldClues.stop()
@@ -798,6 +889,8 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
             observation.x, observation.y, observation.z = sample.x, sample.y, sample.z
             observation.health, observation.endurance, observation.alive = sample.health, sample.endurance, sample.alive
             if bodyUnavailable(sample) then
+                melee.stop(ms)
+                stopDescent()
                 pauseRoutine()
                 if scavenger then scavenger.cancel() end
                 worldClues.stop()
@@ -818,10 +911,24 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
             if routine ~= nil then
                 local event = Registry.peek(uid).memory.activityEvent
                 if event ~= nil and event.seq == routine.seq then
-                    setRoutine(nil, nil, event.kind)
-                elseif not sample.complete or threat ~= nil or sample.z ~= routine.anchor.z then
+                    if routine.automatic and routine.id == "return_base" and event.kind == "done" then
+                        pauseRoutine()
+                        setRoutine("haven_idle", configuredHaven, event.kind, true)
+                    else
+                        if routine.automatic then supplyTrip = nil end
+                        setRoutine(nil, nil, event.kind)
+                    end
+                elseif not sample.complete or (threat ~= nil and routine.id ~= "vehicle_exit") or sample.z ~= routine.anchor.z then
                     pauseRoutine()
                 end
+            end
+            if callbacks.vehicleSeated ~= nil and callbacks.vehicleSeated() then
+                melee.stop(ms)
+                if routine ~= nil and CarBrain.detachedOperation(routine.id) and sample.complete then
+                    local result = CarBrain.detached(callbacks.outdoor, routine.id, routine.anchor, routine.seq, true)
+                    if result ~= "running" then setRoutine(nil, nil, result) end
+                end
+                return {kind="idle", intent="vehicle_seated"}
             end
             local latestTarget, targetDistance = nearestFirearmTarget(sample)
             if firearmPending ~= nil and firearmPending.kind == "reload"
@@ -845,40 +952,49 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
             elseif selfCareWasActive then
                 selfCareWasActive = tickSelfCare(nil, false) == true
             end
-            local meleeActive = false
             local waitingForEquip = firearmRefreshBlock ~= nil and firearmRefreshBlock.equipId ~= nil
                 and firearmWaitForObservation(sample, ageMs)
-            if not waitingForEquip and firearmPending == nil and not selfCareActive
-                and sample.meleeEquipped and callbacks.melee ~= nil then
-                local target, nearest = nil, 1
-                for _, seen in ipairs(sample.contacts) do
-                    if seen.zombie and seen.kind == "SERVER_ZOMBIE" and seen.z == sample.z then
-                        local dx, dy = seen.x - sample.x, seen.y - sample.y
-                        local distance = dx * dx + dy * dy
-                        if distance <= nearest then target, nearest = seen.identity, distance end
-                    end
+            if not waitingForEquip and firearmPending == nil and not selfCareActive and callbacks.melee ~= nil
+                    and sample.complete and liveFreshSample(sample, ageMs) then
+                local intent = melee.tick(ms, sample, Decisions.orders[uid] == nil)
+                if intent ~= nil then
+                    stopDescent()
+                    worldClues.stop()
+                    if scavenger then scavenger.cancel() end
+                    return {kind="combat", intent=intent, module="melee"}
                 end
-                if target ~= nil then meleeActive = callbacks.melee(target) == true end
+            else
+                melee.stop(ms)
             end
             local firearmPolicyWait = waitingForEquip
-            if not waitingForEquip and firearmPending == nil and not selfCareActive and not meleeActive then
+            if not waitingForEquip and firearmPending == nil and not selfCareActive and not melee.withdrawing(ms) then
                 local _, waiting = firearmPolicy(sample, ageMs)
                 firearmPolicyWait = waiting == true
             end
-            local skipDecisionTick = firearmPending ~= nil or meleeActive or firearmPolicyWait
+            local skipDecisionTick = firearmPending ~= nil or firearmPolicyWait
                 or (selfCareActive and selfCareSafe)
             local need
-            if not skipDecisionTick and selfCareSafe and Decisions.orders[uid] == nil and scavenger then
+            if not skipDecisionTick and selfCareSafe and Decisions.orders[uid] == nil and scavenger
+                    and (routine == nil or routine.automatic) then
                 need = callbacks.scavengeNeed(needWish)
             end
-            if routine ~= nil or need ~= nil or skipDecisionTick or not selfCareSafe or Decisions.orders[uid] ~= nil then
+            selectSupplyRoutine(sample, needs, need, selfCareSafe and not skipDecisionTick)
+            local canExplore = routine == nil and need == nil and not skipDecisionTick
+                and selfCareSafe and Decisions.orders[uid] == nil
+            if not canExplore then
+                stopDescent()
                 worldClues.stop()
             end
             if scavenger then
-                skipDecisionTick = scavenger.tick(ms, sample, currentNearbyWorld, need) or skipDecisionTick
+                local scavenging = scavenger.tick(ms, sample, currentNearbyWorld, need)
+                if scavenging and supplyTrip and (need == "eat" or need == "drink") then
+                    return {kind="movement", intent="scavenge_supplies"}
+                end
+                skipDecisionTick = scavenging or skipDecisionTick
             end
-            if routine == nil and not skipDecisionTick and selfCareSafe and Decisions.orders[uid] == nil and need == nil then
-                skipDecisionTick = worldClues.tick(ms, sample, currentNearbyWorld) or skipDecisionTick
+            if canExplore and not skipDecisionTick then
+                if exploreDownstairs(ms, sample) then return {kind="movement", intent="explore_downstairs"} end
+                skipDecisionTick = worldClues.tick(ms, sample, currentNearbyWorld)
             end
             if not skipDecisionTick then
                 local order = Decisions.orders[uid]
@@ -896,6 +1012,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
         requestContainer = callbacks.requestContainer,
         containerResult = callbacks.containerResult,
         close = function()
+            melee.stop(now())
             worldClues.stop()
             if scavenger then scavenger.cancel() end
             currentNearbyWorld = nil
@@ -921,13 +1038,27 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
                 actor.memory.travelLeg = nil
             end) ~= nil
         end,
+        configureHaven = function(anchor)
+            if anchor ~= nil and (type(anchor) ~= "table" or not finiteNumber(anchor.x)
+                or not finiteNumber(anchor.y) or not finiteNumber(anchor.z) or anchor.z ~= math.floor(anchor.z)) then
+                return false
+            end
+            if routine ~= nil and routine.automatic then
+                pauseRoutine()
+                setRoutine(nil, nil, "haven_changed")
+            end
+            configuredHaven, supplyTrip = anchor, nil
+            return true
+        end,
         routine = function(id, anchor)
-            local outdoors = id == "fish" or id == "hunt" or id == "fortify"
+            local outdoors = id == "fish" or id == "hunt" or id == "fortify" or CarBrain.detachedOperation(id)
             if (id ~= "return_base" and id ~= "haven_idle" and not outdoors)
                 or (outdoors and callbacks.outdoor == nil) or type(anchor) ~= "table"
                 or not finiteNumber(anchor.x) or not finiteNumber(anchor.y) or anchor.z ~= observation.z
                 or bodyUnavailable(currentObservation) or not currentObservation.complete then return false end
+            melee.stop(now())
             if not setRoutine(id, anchor, nil) then return false end
+            supplyTrip = nil
             worldClues.stop()
             if scavenger then scavenger.cancel() end
             retirePendingFirearm("headless_routine_started")
@@ -938,7 +1069,9 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
             if kind == "follow" and (type(playerKey) ~= "string" or playerKey == "") then
                 return false
             end
+            melee.stop(now())
             if routine ~= nil then setRoutine(nil, nil, "cancelled") end
+            supplyTrip = nil
             worldClues.stop()
             if scavenger then scavenger.cancel() end
             if kind ~= "resume" then retirePendingFirearm("headless_order_changed") end
@@ -959,6 +1092,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, compan
                 kind=state and state.kind or "idle", intent=state and state.intent or "idle",
                 action=state and state.action and state.action.status or "none", needWish=needWish,
                 routine=routine and routine.id or "none", routineResult=routineResult or "none",
+                autonomousRoutine=routine and routine.automatic and routine.id or (supplyTrip and "scavenge" or "none"),
                 clueSearches=searches, clueRooms=rooms, soundLeads=sounds}
         end,
     }

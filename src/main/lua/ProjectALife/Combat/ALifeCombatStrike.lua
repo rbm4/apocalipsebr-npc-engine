@@ -92,7 +92,9 @@ end
 
 function Combat.canShove(target)
     local player = false
-    pcall(function() player = instanceof(target, "IsoPlayer") == true end)
+    if type(instanceof) == "function" then
+        pcall(function() player = instanceof(target, "IsoPlayer") == true end)
+    end
     return not player
 end
 

@@ -70,6 +70,7 @@ final class ALifeBrain implements AutoCloseable {
     private long meleeOperation;
     private long meleeCooldownStarted;
     private String lastAcceptedMeleeTarget;
+    private boolean lastAcceptedMeleeShove;
     private ObservationWire.Snapshot meleeSnapshot;
     private ObservationWire.MeleeEquipment meleeEquipment;
     private ObservationWire.EquipCandidate equipCandidate;
@@ -93,6 +94,8 @@ final class ALifeBrain implements AutoCloseable {
     private long outdoorSequence;
     private String outdoorPhase;
     private String outdoorResult;
+    private boolean vehicleSeated;
+    private long vehiclePositionRequestedAt;
 
     ALifeBrain(WalkingSession walking, ALifeMemory memory) throws IOException {
         this.walking = walking;
@@ -105,6 +108,7 @@ final class ALifeBrain implements AutoCloseable {
                 && frame.get(0) instanceof String kind && frame.get(1) instanceof Double x
                 && frame.get(2) instanceof Double y && frame.get(3) instanceof Double z
                 && frame.get(4) instanceof Double sequence ? outdoor(kind, x, y, z, sequence.longValue()) : "failed"));
+        callbacks.rawset("vehicleSeated", (JavaFunction) (frame, count) -> frame.push(vehicleSeated || vehiclePositionRequestedAt != 0));
         callbacks.rawset("cancelOutdoor", (JavaFunction) (frame, count) -> {
             outdoor = null;
             outdoorResult = null;
@@ -151,7 +155,15 @@ final class ALifeBrain implements AutoCloseable {
             return frame.push(careActive);
         });
         callbacks.rawset("melee", (JavaFunction) (frame, count) -> frame.push(count == 1
-                && frame.get(0) instanceof String identity && queueMelee(identity)));
+                && frame.get(0) instanceof String identity && queueMelee(identity, false)));
+        callbacks.rawset("meleeRetarget", (JavaFunction) (frame, count) -> {
+            if (count == 2 && frame.get(0) instanceof String previous && frame.get(1) instanceof String next) {
+                LoginSession.event("ALIFE_MELEE_RETARGET", previous, next);
+            }
+            return 0;
+        });
+        callbacks.rawset("shove", (JavaFunction) (frame, count) -> frame.push(count == 1
+                && frame.get(0) instanceof String identity && queueMelee(identity, true)));
         callbacks.rawset("requestContainer", (JavaFunction) (frame, count) -> frame.push(count == 1
                 && frame.get(0) instanceof String intent && queueContainer(intent)
                 ? Long.toString(queuedContainer.operation()) : null));
@@ -198,6 +210,15 @@ final class ALifeBrain implements AutoCloseable {
         callbacks.rawset("loadedAt", (JavaFunction) (frame, count) -> frame.push(count == 3
                 && frame.get(0) instanceof Double x && frame.get(1) instanceof Double y
                 && frame.get(2) instanceof Double z && walking.walkablePosition(x, y, z)));
+        callbacks.rawset("downstairsLandings", (JavaFunction) (frame, count) -> {
+            var points = lua.table();
+            int index = 0;
+            int lower = walking.actor().getZi() - 1;
+            for (var landing : walking.downstairsLandings()) {
+                points.rawset((double) ++index, point(landing.x() + .5, landing.y() + .5, lower));
+            }
+            return frame.push(points);
+        });
         callbacks.rawset("tacticalRoute", (JavaFunction) (frame, count) -> frame.push(count == 6
                 && frame.get(0) instanceof Double fromX && frame.get(1) instanceof Double fromY
                 && frame.get(2) instanceof Double fromZ && frame.get(3) instanceof Double toX
@@ -226,12 +247,19 @@ final class ALifeBrain implements AutoCloseable {
 
     boolean isSelf(String name) { return walking.actor().getUsername().equalsIgnoreCase(name); }
 
+    void configureHaven(ALifeControl.Anchor anchor) throws IOException {
+        var position = anchor == null ? null : point(anchor.x() + .5, anchor.y() + .5, anchor.z());
+        if (!Boolean.TRUE.equals(lua.call(runtime.rawget("configureHaven"), position))) {
+            throw new IOException("A-Life rejected the haven anchor");
+        }
+    }
+
     boolean startRoutine(String kind, ALifeControl.Anchor anchor) throws IOException {
         var actor = walking.actor();
         if (freshTeamMember() == null || anchor.z() != actor.getZi()) {
             return false;
         }
-        if ("fortify".equals(kind)) {
+        if ("fortify".equals(kind) || kind.startsWith("vehicle_")) {
             if (Math.hypot(anchor.x() + .5 - actor.getX(), anchor.y() + .5 - actor.getY()) > 18
                     || actor.getCell().getGridSquare(anchor.x(), anchor.y(), anchor.z()) == null) return false;
         } else if (!validAnchor(anchor, true)) return false;
@@ -286,17 +314,33 @@ final class ALifeBrain implements AutoCloseable {
     ModWire.Command pendingOutdoor() { return outdoor; }
 
     void confirmOutdoor(ModWire.Command command, ModWire.Result result) {
+        String outcome = result.accepted() ? result.payload() : "failed";
+        if (command.command().startsWith("vehicle_") && ("boarded".equals(outcome) || "exited".equals(outcome))) {
+            vehicleSeated = "boarded".equals(outcome);
+            vehiclePositionRequestedAt = System.nanoTime();
+        }
         if (command != outdoor) return;
         outdoor = null;
-        String outcome = result.accepted() ? result.payload() : "failed";
         switch (outcome) {
             case "running" -> { }
-            case "caught", "empty", "hit", "miss", "built", "failed" -> outdoorResult = outcome;
+            case "caught", "empty", "hit", "miss", "built", "boarded", "exited", "arrived", "equipped", "failed" -> outdoorResult = outcome;
             default -> outdoorResult = "survey".equals(command.command()) && outcome.matches("window [0-9]+ [0-9]+")
                     ? outcome : "failed";
         }
-        if (outdoorResult != null) LoginSession.event("ALIFE_OUTDOOR_RESULT", command.command(), outdoorResult);
+        if (outdoorResult != null) {
+            if (command.command().startsWith("vehicle_") || "melee_equip".equals(command.command())) {
+                LoginSession.event("ALIFE_OUTDOOR_RESULT", command.command(), outdoorResult, "actor=" + command.actorId());
+            } else {
+                LoginSession.event("ALIFE_OUTDOOR_RESULT", command.command(), outdoorResult);
+            }
+        }
     }
+
+    boolean vehiclePositionPending(long sentAt) {
+        return (vehicleSeated || vehiclePositionRequestedAt != 0) && sentAt >= vehiclePositionRequestedAt;
+    }
+
+    void vehiclePositionApplied() { vehiclePositionRequestedAt = 0; }
 
     void confirmDialogue(ModWire.Result result) throws IOException {
         dialogue = null;
@@ -660,8 +704,8 @@ final class ALifeBrain implements AutoCloseable {
 
     boolean hasQueuedSelfCare() { return selfCare.hasQueued(); }
 
-    private boolean canMelee(long now) {
-        return meleeSnapshot != null && meleeEquipment != null && meleeSnapshot.alive()
+    private boolean canMelee(long now, boolean shove) {
+        return meleeSnapshot != null && (shove || meleeEquipment != null) && meleeSnapshot.alive() && !meleeSnapshot.staggered()
                 && !meleeSnapshot.asleep() && !meleeSnapshot.onFloor() && meleeSnapshot.z() == floor
                 && now - observationSentAt < ObservationWire.MAX_AGE_MS * 1_000_000L
                 && !careActive && !selfCare.hasQueued() && !walking.moving() && !routeActive
@@ -670,20 +714,21 @@ final class ALifeBrain implements AutoCloseable {
                 && walking.actor().getZi() == floor && walking.actor().getCurrentSquare() != null;
     }
 
-    private boolean queueMelee(String identity) {
+    private boolean queueMelee(String identity, boolean shove) {
         long now = System.nanoTime();
-        if (!canMelee(now)) return false;
+        if (!canMelee(now, shove)) return false;
         if (queuedMelee != null || inFlightMelee != null) return true;
         if (meleeOperation == Long.MAX_VALUE) return false;
         for (var target : meleeSnapshot.contacts()) {
             if (target.kind() != ObservationWire.Kind.SERVER_ZOMBIE || !target.identity().equals(identity)
                     || target.z() != meleeSnapshot.z()
-                    || Math.hypot(target.x() - meleeSnapshot.x(), target.y() - meleeSnapshot.y()) > 1) continue;
+                    || Math.hypot(target.x() - meleeSnapshot.x(), target.y() - meleeSnapshot.y()) > (shove ? .85 : 1)) continue;
             if (meleeOperation != 0 && now - meleeCooldownStarted < MELEE_COOLDOWN_NANOS) {
-                return identity.equals(lastAcceptedMeleeTarget);
+                return shove == lastAcceptedMeleeShove && identity.equals(lastAcceptedMeleeTarget);
             }
             queuedMelee = new MeleeWire.Request(++meleeOperation, walking.actor().getOnlineID(),
-                    meleeEquipment.actorInstance(), meleeEquipment.weaponId(), target.id(), target.instance());
+                    shove ? meleeSnapshot.actorInstance() : meleeEquipment.actorInstance(),
+                    shove ? 0 : meleeEquipment.weaponId(), target.id(), target.instance());
             meleeCooldownStarted = now;
             return true;
         }
@@ -695,7 +740,7 @@ final class ALifeBrain implements AutoCloseable {
     MeleeWire.Request dispatchMelee() {
         var request = queuedMelee;
         queuedMelee = null;
-        if (request == null || inFlightMelee != null || !canMelee(System.nanoTime())) return null;
+        if (request == null || inFlightMelee != null || !canMelee(System.nanoTime(), request.shove())) return null;
         return inFlightMelee = request;
     }
 
@@ -706,7 +751,10 @@ final class ALifeBrain implements AutoCloseable {
         inFlightMelee = null;
         meleeCooldownStarted = System.nanoTime();
         lastAcceptedMeleeTarget = accepted ? "z:" + request.zombieId() + ":" + request.zombieInstance() : null;
-        LoginSession.event(accepted ? "ALIFE_MELEE_ACCEPTED" : "ALIFE_MELEE_REJECTED", Long.toString(request.operation()));
+        lastAcceptedMeleeShove = request.shove();
+        String kind = request.shove() ? "ALIFE_SHOVE" : "ALIFE_MELEE";
+        LoginSession.event(kind + (accepted ? "_ACCEPTED" : "_REJECTED"), Long.toString(request.operation()),
+                "target=z:" + request.zombieId() + ":" + request.zombieInstance());
     }
 
     private boolean queueFirearm(String id, String lease, String kindName, Double weaponValue,
@@ -1007,6 +1055,8 @@ final class ALifeBrain implements AutoCloseable {
             nearbySample = null;
         } else if (nearbyWorld != null) {
             nearbySample = new NearbySample(nearbyTable(nearbyWorld, sentAt), sentAt, snapshot.x(), snapshot.y(), snapshot.z());
+        } else if (nearbySample != null && nearbySample.z() != snapshot.z()) {
+            nearbySample = null;
         }
         boolean firearmConfirmed = snapshot != null && snapshot.alive()
                 ? reconcileFirearmEquipment(firearmEquipment) : reconcileFirearmEquipment(null);
@@ -1034,6 +1084,7 @@ final class ALifeBrain implements AutoCloseable {
         sample.rawset("alive", snapshot.alive());
         sample.rawset("asleep", snapshot.asleep());
         sample.rawset("onFloor", snapshot.onFloor());
+        sample.rawset("staggered", snapshot.staggered());
         sample.rawset("gait", snapshot.gait().name().toLowerCase(Locale.ROOT));
         sample.rawset("complete", snapshot.complete());
         sample.rawset("meleeEquipped", equipment != null);
@@ -1058,6 +1109,7 @@ final class ALifeBrain implements AutoCloseable {
             view.rawset("z", (double) contact.z());
             if (Float.isFinite(contact.direction())) view.rawset("direction", (double) contact.direction());
             view.rawset("targetingActor", contact.targetingActor());
+            view.rawset("staggered", contact.staggered());
             contacts.rawset((double) index++, view);
             if (closest == null && contact.zombie()) closest = contact;
         }

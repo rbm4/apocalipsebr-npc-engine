@@ -30,7 +30,7 @@ class MeleeWireTest {
         assertThrows(IOException.class, () -> decode(Arrays.copyOf(bytes, bytes.length - 1)));
         assertThrows(IOException.class, () -> decode(Arrays.copyOf(bytes, bytes.length + Float.BYTES)));
         assertThrows(IOException.class, () -> decode(ByteBuffer.wrap(bytes).putLong(0, 0).array()));
-        assertThrows(IOException.class, () -> encode(new MeleeWire.Request(7, (short) 3, 51, 0, (short) 8, 64)));
+        assertTrue(decode(encode(new MeleeWire.Request(7, (short) 3, 51, 0, (short) 8, 64))).shove());
     }
 
     private static byte[] encode(MeleeWire.Request request) throws IOException {

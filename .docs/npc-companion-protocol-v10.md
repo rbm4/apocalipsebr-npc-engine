@@ -4,7 +4,11 @@ The engine uses TLS 1.3 and Java's default trust to verify the managed ingress, 
 
 The protocol uses exact equality of the Project Zomboid version string and the original JAR SHA-256. The engine verifies its runtime JAR against its own package metadata. The agent verifies its runtime JAR against its own build fingerprint before opening the listener. Different platform archives need an explicit, separately verified compatibility contract.
 
-## Framing
+## Advanced melee in version 25
+
+Use matching v25 engine and agent builds. Observation format 13 adds the authoritative actor instance after the contact list and uses body flag bit 3 for stagger or hit reaction. The contact byte uses bit 0 for targeting the companion and bit 1 for stagger or knockdown. A melee request with weapon ID zero is a shove. The request keeps the same actor, target and operation identifiers as a weapon strike, including the shared replay and cooldown checks.
+
+## Framing (version 11 baseline)
 
 All integers use big-endian byte order. The fixed header is 36 bytes.
 
@@ -18,7 +22,9 @@ All integers use big-endian byte order. The fixed header is 36 bytes.
 | Request ID | 8 | Positive correlation ID |
 | Sequence | 8 | Positive message sequence |
 
-Version 11 uses one request in flight per session. Hello uses request and sequence 1. Subsequent requests increment both values by one. Replies echo both. The listener rejects a stale generation, a duplicated or out-of-order sequence, an unexpected kind, or an invalid payload. Frames with unknown format, unknown kind, or invalid header bounds close the transport. Both implementations validate the size before allocating payload memory.
+Hello uses request and sequence 1. Subsequent requests increment both values by one. Replies echo both. Version 25 gameplay allows one outstanding `WorldChunk` request across the roster alongside one foreground exchange. Chunk replies may arrive before or after foreground replies. The host matches each reply by request ID, generation and expected kind. Content synchronization remains sequential. The listener rejects a stale generation, duplicated or out-of-order request sequence, unexpected kind, or invalid payload. Frames with unknown format, unknown kind, or invalid header bounds close the transport.
+
+The host checks every actor for movement and combat before scheduling background work. Chunk requests rotate across admitted actors. The server reserves every fourth owner scheduling opportunity for pending chunk work and otherwise gives movement and combat precedence over chunks. Chunk encoding runs outside the simulation owner. The host applies snapshots on its native owner and discards replies for chunks retired by intervening movement. A chunk frame already being written can still occupy the shared TCP stream until that frame finishes.
 
 A token is a one-byte length followed by 1–64 ASCII characters from `[A-Za-z0-9_.-]`. A runtime build is a version token followed by its 32-byte raw SHA-256 digest. UUIDs are two 64-bit words, most significant word first.
 

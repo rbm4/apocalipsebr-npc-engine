@@ -23,6 +23,8 @@ import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -46,6 +48,13 @@ public final class CompanionConnection {
     private volatile boolean authorized;
     private long nextRequest = 2;
     private CompanionContent sessionContent;
+    private CompanionReplies replies;
+    private ChunkExchange chunkExchange;
+    private int nextChunkSlot;
+    private int nextBackgroundSlot;
+
+    private record ChunkExchange(ActorSlot slot, Wire.ChunkQuery query, long deadline,
+                                 CompletableFuture<CompanionReplies.Reply> reply) {}
     private final java.util.List<ActorSlot> slots = new java.util.ArrayList<>();
     private final ScheduledExecutorService nativeOwner = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().daemon().name("npc-native-owner").factory());
@@ -244,20 +253,8 @@ public final class CompanionConnection {
         long request = nextRequest++;
         long started = System.nanoTime();
         try {
-            Wire.send(output, command, generation, request, payload);
-            var frame = Wire.readHeader(input);
-            if (!frame.matches(response, generation, request)
-                    || response == ZOMBIE_RESULT && frame.size() > ZombieWire.RESULT_BYTES
-                    || response == OBSERVE_RESULT && frame.size() > ObservationWire.RESULT_BYTES
-                    || response == ACTOR_ACTION_RESULT && frame.size() > ActionWire.RESULT_BYTES
-                    || response == ACTOR_SELF_CARE_RESULT && frame.size() > SelfCareWire.RESULT_BYTES
-                    || response == ACTOR_MELEE_RESULT && frame.size() != 1
-                    || response == ACTOR_FIREARM_RESULT && frame.size() != FirearmWire.RESULT_BYTES
-                    || response == ACTOR_CONTAINER_RESULT && frame.size() != ContainerActionWire.RESULT_BYTES
-                    || response == MOD_RESULT && frame.size() > ModWire.MAX_RESULT_BYTES) {
-                throw new IOException("Invalid companion response to " + command);
-            }
-            var result = Wire.payload(input, frame);
+            var reply = request(input, output, command, response, generation, request, payload);
+            var result = reply.payload();
             arm(Wire.IDLE_MS);
             long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
             if (elapsed >= 1000) LoginSession.event("COMPANION_SLOW_REQUEST", command.name(), "sequence=" + request, "elapsedMs=" + elapsed);
@@ -287,7 +284,8 @@ public final class CompanionConnection {
         final long generation;
         long nextPoll;
         long nextZombieExchange;
-        boolean chunkDue;
+        Future<Boolean> chunkApply;
+        boolean clockDue;
         Wire.ActorState actor;
         CompanionWorldSession world;
         ScheduledFuture<?> cycle;
@@ -309,6 +307,7 @@ public final class CompanionConnection {
         long worldDeadline = System.nanoTime() + config.worldTimeout().toNanos();
         long heartbeat = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Wire.HEARTBEAT_MS);
         boolean allReady = false;
+        replies = new CompanionReplies(input);
         while (!stopping.get() && (indefinite || System.nanoTime() - finish < 0)) {
             if (System.nanoTime() - heartbeat >= 0) {
                 arm(Wire.HEARTBEAT_MS);
@@ -327,7 +326,7 @@ public final class CompanionConnection {
                 }
                 if (slot.world == null) continue;
                 working = true;
-                pumpActor(slot, input, output, gameplay);
+                pumpActor(slot, input, output);
                 if (slot.world.ready() && slot.cycle == null && (slot.index == 0 || primary.cycle != null)) {
                     startCycles(slot, input, output, gameplay, count > 1);
                 }
@@ -335,6 +334,16 @@ public final class CompanionConnection {
                     throw new IOException("Companion world synchronization deadline exceeded for slot " + slot.index);
                 }
             }
+            pollChunkReply();
+            for (int offset = 0; offset < slots.size(); offset++) {
+                int index = (nextBackgroundSlot + offset) % slots.size();
+                var slot = slots.get(index);
+                if (slot.world != null && pumpBackground(slot, input, output, gameplay)) {
+                    nextBackgroundSlot = (index + 1) % slots.size();
+                    break;
+                }
+            }
+            dispatchChunk(input, output);
             if (!allReady && slots.stream().allMatch(slot -> slot.cycle != null)) {
                 allReady = true;
                 finish = System.nanoTime() + config.hold().toNanos();
@@ -343,7 +352,7 @@ public final class CompanionConnection {
             if (persistent && slots.stream().anyMatch(slot -> slot.world == null) && System.nanoTime() - worldDeadline >= 0) {
                 throw new IOException("Companion actor admission deadline exceeded");
             }
-            if (!working) Thread.sleep(100);
+            Thread.sleep(working ? 2 : 100);
         }
         for (var slot : slots) {
             checkCycleTick(slot);
@@ -386,7 +395,7 @@ public final class CompanionConnection {
         slot.nextPoll = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay);
     }
 
-    private void pumpActor(ActorSlot slot, DataInputStream input, DataOutputStream output, boolean gameplay)
+    private void pumpActor(ActorSlot slot, DataInputStream input, DataOutputStream output)
             throws IOException, InterruptedException {
         var world = slot.world;
         long generation = slot.generation;
@@ -479,9 +488,26 @@ public final class CompanionConnection {
                     world.sweepStarted() + config.worldTimeout().toNanos());
             bytes.reset();
         }
-        // At most one background exchange between movement opportunities. Alternate
-        // zombies and chunks when both are due, even under sustained movement traffic.
-        if (!slot.chunkDue && gameplay && slot.cycle != null && System.nanoTime() - slot.nextZombieExchange >= 0) {
+    }
+
+    private boolean pumpBackground(ActorSlot slot, DataInputStream input, DataOutputStream output, boolean gameplay)
+            throws IOException, InterruptedException {
+        var world = slot.world;
+        long generation = slot.generation;
+        var bytes = new ByteArrayOutputStream();
+        if (slot.chunkApply != null && slot.chunkApply.isDone()) {
+            slot.clockDue = completed(slot.chunkApply);
+            slot.chunkApply = null;
+        }
+        if (slot.clockDue) {
+            slot.clockDue = false;
+            new DataOutputStream(bytes).writeShort(slot.actor.baseline().onlineId());
+            var clock = contentExchange(input, output, generation, WORLD_TIME, WORLD_TIME_STATE, bytes.toByteArray());
+            awaitContent(() -> { world.applyClock(clock); return null; }, input, output, generation,
+                    world.sweepStarted() + config.worldTimeout().toNanos());
+            return true;
+        }
+        if (gameplay && slot.cycle != null && System.nanoTime() - slot.nextZombieExchange >= 0) {
             long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
             var report = awaitContent(world::zombieReport, input, output, generation, ownerDeadline);
             report.write(new DataOutputStream(bytes));
@@ -498,20 +524,49 @@ public final class CompanionConnection {
                         input, output, generation, ownerDeadline);
             }
             slot.nextZombieExchange = sentAt + TimeUnit.MILLISECONDS.toNanos(200);
-            slot.chunkDue = true;
-        } else {
-            world.query().write(new DataOutputStream(bytes));
-            var response = contentExchange(input, output, generation, WORLD_CHUNK, WORLD_CHUNK_STATE, bytes.toByteArray());
-            boolean completedSweep = awaitContent(() -> world.apply(response), input, output, generation,
-                    world.sweepStarted() + config.worldTimeout().toNanos());
-            slot.chunkDue = false;
-            if (completedSweep) {
-                bytes.reset();
-                new DataOutputStream(bytes).writeShort(slot.actor.baseline().onlineId());
-                var clock = contentExchange(input, output, generation, WORLD_TIME, WORLD_TIME_STATE, bytes.toByteArray());
-                awaitContent(() -> { world.applyClock(clock); return null; }, input, output, generation,
-                        world.sweepStarted() + config.worldTimeout().toNanos());
-            }
+            return true;
+        }
+        return false;
+    }
+
+    private void pollChunkReply() throws IOException, InterruptedException {
+        var chunk = chunkExchange;
+        if (chunk == null) return;
+        if (!chunk.reply().isDone()) {
+            if (System.nanoTime() - chunk.deadline() >= 0) throw new IOException("Companion chunk reply timed out");
+            return;
+        }
+        var response = completed(chunk.reply()).payload();
+        var slot = chunk.slot();
+        slot.chunkApply = nativeOwner.submit(() -> slot.world.apply(chunk.query(), response));
+        chunkExchange = null;
+    }
+
+    private void dispatchChunk(DataInputStream input, DataOutputStream output) throws IOException, InterruptedException {
+        if (chunkExchange != null) return;
+        for (int offset = 0; offset < slots.size(); offset++) {
+            int index = (nextChunkSlot + offset) % slots.size();
+            var slot = slots.get(index);
+            if (slot.world == null || slot.chunkApply != null || slot.clockDue) continue;
+            long generation = slot.generation;
+            var query = awaitContent(slot.world::query, input, output, generation,
+                    slot.world.sweepStarted() + config.worldTimeout().toNanos());
+            var bytes = new ByteArrayOutputStream();
+            query.write(new DataOutputStream(bytes));
+            long request = nextRequest++;
+            var reply = replies.expect(WORLD_CHUNK_STATE, generation, request);
+            Wire.send(output, WORLD_CHUNK, generation, request, bytes.toByteArray());
+            chunkExchange = new ChunkExchange(slot, query, System.nanoTime() + TimeUnit.SECONDS.toNanos(15), reply);
+            nextChunkSlot = (index + 1) % slots.size();
+            return;
+        }
+    }
+
+    private static <T> T completed(Future<T> future) throws IOException, InterruptedException {
+        try {
+            return future.get();
+        } catch (ExecutionException failure) {
+            throw new IOException("Companion asynchronous work failed", failure.getCause());
         }
     }
 
@@ -538,22 +593,34 @@ public final class CompanionConnection {
         }
     }
 
-    private static Wire.ActorState acquire(DataInputStream input, DataOutputStream output, long generation,
+    private Wire.ActorState acquire(DataInputStream input, DataOutputStream output, long generation,
             long request, Wire.ActorControl actorControl) throws IOException {
-        actorControl.acquire(output, generation, request);
-        var frame = Wire.readHeader(input);
-        if (!frame.matches(ACTOR_STATE, generation, request)) {
-            throw new IOException("Invalid companion response to " + ACTOR_ACQUIRE);
-        }
-        return Wire.ActorState.read(Wire.payload(input, frame));
+        byte[] payload = actorControl.isALife() ? new byte[]{(byte) actorControl.ordinal()} : new byte[0];
+        return Wire.ActorState.read(request(input, output, ACTOR_ACQUIRE, ACTOR_STATE, generation, request, payload).payload());
     }
 
-    private static void exchange(DataInputStream input, DataOutputStream output, long generation, long request,
+    private void exchange(DataInputStream input, DataOutputStream output, long generation, long request,
             Wire.Kind command, Wire.Kind response) throws IOException {
-        Wire.send(output, command, generation, request);
-        var frame = Wire.readHeader(input);
-        if (frame.size() != 0 || !frame.matches(response, generation, request)) {
+        if (request(input, output, command, response, generation, request, new byte[0]).frame().size() != 0) {
             throw new IOException("Invalid companion response to " + command);
+        }
+    }
+
+    private CompanionReplies.Reply request(DataInputStream input, DataOutputStream output, Wire.Kind command,
+            Wire.Kind response, long generation, long sequence, byte[] payload) throws IOException {
+        var expected = replies == null ? null : replies.expect(response, generation, sequence);
+        Wire.send(output, command, generation, sequence, payload);
+        if (expected == null) {
+            var frame = Wire.readHeader(input);
+            if (!frame.matches(response, generation, sequence)) throw new IOException("Unexpected companion reply");
+            return CompanionReplies.readPayload(input, frame);
+        }
+        try {
+            // The socket deadline closes the connection if the foreground reply stalls.
+            return completed(expected);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Companion reply interrupted", interrupted);
         }
     }
 

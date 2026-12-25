@@ -44,7 +44,7 @@ public final class CompanionWorldSession implements AutoCloseable {
     private int teamSize = 1;
     private final List<Chunk> chunks = new ArrayList<>();
     private Wire.ChunkPosition center;
-    private WalkingSession localActor;
+    private volatile WalkingSession localActor;
     private GameplaySession gameplay;
     private CompanionBrain brain;
     private ALifeBrain alifeBrain;
@@ -63,7 +63,7 @@ public final class CompanionWorldSession implements AutoCloseable {
     private int cursor;
     private int changed;
     private boolean waiting;
-    private long sweepStarted = System.nanoTime();
+    private volatile long sweepStarted = System.nanoTime();
 
     public CompanionWorldSession(Wire.ActorBaseline actor, long generation, DataInputStream baseline, int slot,
                                  CompanionWorldSession primary) throws IOException {
@@ -163,7 +163,12 @@ public final class CompanionWorldSession implements AutoCloseable {
         MovementTransport movement = update -> queueMovement(movementSample(update));
         if (pendingDoor == null) {
             if (alifeBrain != null) {
-                alifeControl.tick();
+                alifeControl.tick(target -> {
+                    for (var member : localViews) {
+                        if (member.slot == target) return member.alifeControl;
+                    }
+                    return null;
+                });
                 alifeBrain.tick(movement, update -> {
                     // Replace speculative movement from the cancelled route. Wait for the stop to
                     // settle before publishing any samples from its replacement.
@@ -204,6 +209,13 @@ public final class CompanionWorldSession implements AutoCloseable {
     public void applyObservation(ObservationWire.Exchange result, long observedGeneration, long sentAt) throws IOException {
         if (observedGeneration != generation || result.zombies().actorId() != actor.onlineId() || alifeBrain == null) {
             throw new IOException("Companion observation belongs to another actor lease");
+        }
+        var snapshot = result.snapshot();
+        if (alifeBrain.vehiclePositionPending(sentAt) && snapshot != null && snapshot.alive()
+                && world.cell().getGridSquare(snapshot.x(), snapshot.y(), snapshot.z()) != null) {
+            localActor.reconcilePosition(snapshot.x(), snapshot.y(), snapshot.z());
+            recenter(Wire.ChunkPosition.at(snapshot.x(), snapshot.y()));
+            alifeBrain.vehiclePositionApplied();
         }
         applyZombies(result.zombies(), sentAt);
         alifeBrain.observe(result.snapshot(), result.needs(), result.selfCare(), result.meleeEquipment(),
@@ -381,9 +393,14 @@ public final class CompanionWorldSession implements AutoCloseable {
         center = next;
     }
 
-    public boolean apply(DataInputStream response) throws IOException {
-        var chunk = chunks.get(cursor);
-        if (response.readInt() != chunk.x || response.readInt() != chunk.y) throw new IOException("Unexpected world chunk coordinates");
+    public boolean apply(Wire.ChunkQuery query, DataInputStream response) throws IOException {
+        if (response.readInt() != query.x() || response.readInt() != query.y()) {
+            throw new IOException("Unexpected world chunk coordinates");
+        }
+        // Accepted movement may have moved the streaming window while the reply was in flight.
+        var chunk = chunks.stream().filter(candidate -> candidate.x == query.x() && candidate.y == query.y())
+                .findFirst().orElse(null);
+        if (chunk == null) return false;
         var status = Wire.ChunkStatus.read(response.readUnsignedByte());
         switch (status) {
             case WAITING -> waiting = true;
@@ -422,7 +439,7 @@ public final class CompanionWorldSession implements AutoCloseable {
             localActor = new WalkingSession(world.cell(), actor.name(), spawn, profile, null, slot);
             LoginSession.event("LOCAL_ACTOR_READY", Short.toString(actor.onlineId()));
         }
-        if (++cursor == chunks.size()) {
+        if (chunk == chunks.get(cursor) && ++cursor == chunks.size()) {
             cursor = 0;
             if (!waiting && ready()) {
                 LoginSession.event("WORLD_SYNCED", "chunks=" + world.loadedChunks().size(), "changed=" + changed);

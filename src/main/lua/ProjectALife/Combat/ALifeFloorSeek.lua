@@ -63,6 +63,15 @@ function FloorSeek.free(square)
     return square ~= nil and type(square.isFree) == "function" and square:isFree(false) == true
 end
 
+function FloorSeek.closestPoint(points, x, y)
+    local best, cost
+    for _, point in ipairs(points) do
+        local d = (point.x - x) ^ 2 + (point.y - y) ^ 2
+        if cost == nil or d < cost then best, cost = point, d end
+    end
+    return best
+end
+
 function FloorSeek.stairDown(shell, target)
     local combat = ProjectALife.Combat
     local sx, sy, sz = combat.xyzOf(shell)
@@ -81,17 +90,17 @@ function FloorSeek.stairDown(shell, target)
     end
     if best == nil then return nil, "seek_no_stairs" end
     if cost > 2.25 then return best, "seek_stair_approach" end
-    local lower, nearest = nil, nil
+    local landings = {}
     local gz = math.floor(tz + 0.5)
     for x = math.floor(tx) - 2, math.floor(tx) + 2 do
         for y = math.floor(ty) - 2, math.floor(ty) + 2 do
             local square = combat.squareAt(x + 0.5, y + 0.5, gz)
             if FloorSeek.free(square) then
-                local d = (x + 0.5 - tx) ^ 2 + (y + 0.5 - ty) ^ 2
-                if nearest == nil or d < nearest then lower, nearest = { x = x + 0.5, y = y + 0.5, z = gz }, d end
+                landings[#landings + 1] = {x=x + 0.5, y=y + 0.5, z=gz}
             end
         end
     end
+    local lower = FloorSeek.closestPoint(landings, tx, ty)
     if lower == nil then return nil, "seek_goal_unloaded" end
     return lower, "seek_stair_descend"
 end

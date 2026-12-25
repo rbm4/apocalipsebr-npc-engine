@@ -45,12 +45,22 @@ function Activity.dropStaleCalm(actor, memory, context)
     return true
 end
 
+local CarBrain = require "ProjectALife/Driving/ALifeCarBrain"
+
 function Activity.evaluate(actor, shell, context)
     local memory = actor.memory
     if context.activityHaven ~= nil then
         -- Detached shells can travel to a supplied haven. The remote haven
         -- path has no inventory, camp rendering or native animation effects.
         local id = type(memory) == "table" and memory.activityId or nil
+        if CarBrain.detachedOperation(id) and context.threat == nil then
+            local haven = context.activityHaven(actor)
+            if haven ~= nil and context.activityOutdoor ~= nil then
+                local result = CarBrain.detached(context.activityOutdoor, id, haven.depot, memory.activitySeq, false)
+                if result ~= "running" then Activity.report(actor, context, result) end
+                return {kind="idle", intent=id, cooldownUntilMs=context.now + 250}
+            end
+        end
         if context.threat ~= nil or (id ~= "return_base" and id ~= "haven_idle" and id ~= "fish" and id ~= "hunt"
             and id ~= "fortify") then
             return nil

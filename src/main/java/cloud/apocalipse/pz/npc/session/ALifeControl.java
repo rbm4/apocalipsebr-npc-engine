@@ -15,11 +15,12 @@ import java.util.Properties;
 import java.util.StringJoiner;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.function.IntFunction;
 import se.krka.kahlua.vm.KahluaTable;
 
 /** The launching operator's stdin feeds one lease. Only its native owner applies commands. */
 final class ALifeControl implements AutoCloseable {
-    enum Kind { HOLD, PATROL, FOLLOW, PROFILE, RESUME, STATUS, CONTAINER, TALK, ROUTINE }
+    enum Kind { HOLD, PATROL, FOLLOW, PROFILE, RESUME, STATUS, CONTAINER, TALK, ROUTINE, HAVEN }
 
     record Anchor(int x, int y, int z) {
         static Anchor parse(String value) {
@@ -39,11 +40,13 @@ final class ALifeControl implements AutoCloseable {
             String value = parts.length == 2 ? parts[1] : null;
             return switch (kind) {
                 case PATROL -> new Command(kind, null, Anchor.parse(required(value)));
+                case HAVEN -> new Command(kind, null, "clear".equals(value) ? null : Anchor.parse(required(value)));
                 case FOLLOW, TALK -> new Command(kind, player(value), null);
                 case ROUTINE -> {
                     String[] routine = required(value).split("\s+", 2);
                     if (routine.length != 2
-                            || !java.util.Set.of("return_base", "haven_idle", "fish", "hunt", "fortify").contains(routine[0])) {
+                            || !java.util.Set.of("return_base", "haven_idle", "fish", "hunt", "fortify", "vehicle_enter",
+                                    "vehicle_passenger", "vehicle_drive", "vehicle_exit").contains(routine[0])) {
                         throw new IllegalArgumentException();
                     }
                     yield new Command(kind, routine[0], Anchor.parse(routine[1]));
@@ -58,31 +61,36 @@ final class ALifeControl implements AutoCloseable {
         }
     }
 
-    private record State(String profile, Kind order, Anchor anchor, String leader) {
+    private record State(String profile, Kind order, Anchor anchor, String leader, Anchor haven) {
         State apply(Command command) {
             return switch (command.kind()) {
-                case HOLD -> new State(profile, Kind.HOLD, anchor, null);
-                case PATROL -> new State(profile, Kind.PATROL, command.anchor(), null);
-                case FOLLOW -> new State(profile, Kind.FOLLOW, anchor, command.argument());
-                case PROFILE -> new State(command.argument(), order, anchor, leader);
-                case RESUME -> new State(profile, Kind.RESUME, anchor, null);
+                case HOLD -> new State(profile, Kind.HOLD, anchor, null, haven);
+                case PATROL -> new State(profile, Kind.PATROL, command.anchor(), null, haven);
+                case FOLLOW -> new State(profile, Kind.FOLLOW, anchor, command.argument(), haven);
+                case PROFILE -> new State(command.argument(), order, anchor, leader, haven);
+                case RESUME -> new State(profile, Kind.RESUME, anchor, null, haven);
+                case HAVEN -> new State(profile, order, anchor, leader, command.anchor());
                 case STATUS, CONTAINER, TALK, ROUTINE -> this;
             };
         }
     }
 
+    private record TargetedCommand(int slot, Command command) { }
+
     private static final int MAX_LINE = 256;
     private final ALifeBrain brain;
     private final Path path;
     private final long generation;
+    private final int slot;
     private final String initialProfile;
-    private final ArrayBlockingQueue<Command> commands = new ArrayBlockingQueue<>(16);
+    private final ArrayBlockingQueue<TargetedCommand> commands = new ArrayBlockingQueue<>(16);
     private State state;
     private Thread reader;
 
     ALifeControl(ALifeBrain brain, Companion config, long generation, int slot, boolean roster) throws IOException {
         this.brain = brain;
         this.generation = generation;
+        this.slot = slot;
         initialProfile = roster ? brain.randomProfile() : "patrol";
         String identity = config.host().toLowerCase(Locale.ROOT) + "\n" + config.port() + "\n" + config.apiKey().id()
                 + (slot == 0 ? "" : "\nslot=" + slot);
@@ -92,9 +100,10 @@ final class ALifeControl implements AutoCloseable {
         if (config.alifeProfile() != null) state = state.apply(new Command(Kind.PROFILE, profile(config.alifeProfile()), null));
         if (state.anchor() != null && !brain.validAnchor(state.anchor(), false)) {
             LoginSession.event("ALIFE_CONTROL_REJECTED", "saved_anchor_unavailable");
-            state = new State(state.profile(), Kind.HOLD, null, null);
+            state = new State(state.profile(), Kind.HOLD, null, null, state.haven());
         }
         apply(state);
+        brain.configureHaven(state.haven());
         if (config.alifeConsole() && slot == 0) {
             LoginSession.event("ALIFE_CONTROL_READY", "generation=" + generation);
             reader = Thread.ofVirtual().name("npc-alife-console").start(this::readCommands);
@@ -126,15 +135,35 @@ final class ALifeControl implements AutoCloseable {
 
     private void enqueue(String line) {
         try {
-            if (!commands.offer(Command.parse(line))) LoginSession.event("ALIFE_CONTROL_REJECTED", "queue_full");
+            String command = line.strip();
+            int target = slot;
+            if (command.startsWith("slot ")) {
+                String[] fields = command.split("\\s+", 3);
+                if (fields.length != 3) throw new IllegalArgumentException();
+                target = Integer.parseInt(fields[1]);
+                if (target < 0 || target >= 4) throw new IllegalArgumentException();
+                command = fields[2];
+            }
+            offer(new TargetedCommand(target, Command.parse(command)));
         } catch (IllegalArgumentException invalid) {
             LoginSession.event("ALIFE_CONTROL_REJECTED", "invalid_command");
         }
     }
 
-    void tick() throws IOException {
-        var command = commands.poll();
-        if (command == null) return;
+    private void offer(TargetedCommand command) {
+        if (!commands.offer(command)) LoginSession.event("ALIFE_CONTROL_REJECTED", "queue_full");
+    }
+
+    void tick(IntFunction<ALifeControl> controls) throws IOException {
+        var request = commands.poll();
+        if (request == null) return;
+        if (request.slot() != slot) {
+            var target = controls.apply(request.slot());
+            if (target == null) LoginSession.event("ALIFE_CONTROL_REJECTED", "slot_unavailable");
+            else target.offer(request);
+            return;
+        }
+        var command = request.command();
         if (command.kind() == Kind.STATUS) {
             status();
             return;
@@ -158,7 +187,8 @@ final class ALifeControl implements AutoCloseable {
             return;
         }
         if (command.anchor() != null && !brain.validAnchor(command.anchor(), true)) {
-            LoginSession.event("ALIFE_CONTROL_REJECTED", "patrol_anchor_unavailable");
+            LoginSession.event("ALIFE_CONTROL_REJECTED", command.kind() == Kind.HAVEN
+                    ? "haven_anchor_unavailable" : "patrol_anchor_unavailable");
             return;
         }
         if (command.kind() == Kind.FOLLOW && brain.isSelf(command.argument())) {
@@ -172,7 +202,8 @@ final class ALifeControl implements AutoCloseable {
             LoginSession.event("ALIFE_CONTROL_REJECTED", "state_write_failed");
             return;
         }
-        apply(next);
+        if (command.kind() == Kind.HAVEN) brain.configureHaven(next.haven());
+        else apply(next);
         state = next;
         LoginSession.event("ALIFE_CONTROL_APPLIED", "generation=" + generation,
                 command.kind().name().toLowerCase(Locale.ROOT));
@@ -189,6 +220,8 @@ final class ALifeControl implements AutoCloseable {
                 "module=" + runtime.rawget("module"), "state=" + runtime.rawget("kind"), "intent=" + runtime.rawget("intent"),
                 "action=" + runtime.rawget("action"), "anchor=" + (state.anchor() == null ? "admission" : state.anchor()),
                 "leader=" + (state.leader() == null ? "none" : state.leader()),
+                "haven=" + (state.haven() == null ? "none" : state.haven()),
+                "autonomousRoutine=" + runtime.rawget("autonomousRoutine"),
                 "need=" + runtime.rawget("needWish"),
                 "routine=" + runtime.rawget("routine"), "routineResult=" + runtime.rawget("routineResult"),
                 "clueSearches=" + runtime.rawget("clueSearches"), "clueRooms=" + runtime.rawget("clueRooms"),
@@ -237,7 +270,7 @@ final class ALifeControl implements AutoCloseable {
     }
 
     private State load() {
-        var defaults = new State(initialProfile, Kind.RESUME, null, null);
+        var defaults = new State(initialProfile, Kind.RESUME, null, null, null);
         if (!Files.exists(path)) return defaults;
         try {
             if (Files.size(path) > 2048) throw new IOException("Control state exceeds its bound");
@@ -246,14 +279,16 @@ final class ALifeControl implements AutoCloseable {
             var order = Kind.valueOf(required(properties.getProperty("order")));
             var anchorText = properties.getProperty("anchor");
             var anchor = anchorText == null ? null : Anchor.parse(anchorText);
-            if (order == Kind.PROFILE || order == Kind.STATUS || order == Kind.CONTAINER || order == Kind.TALK || order == Kind.ROUTINE
+            if (order == Kind.PROFILE || order == Kind.STATUS || order == Kind.CONTAINER || order == Kind.TALK || order == Kind.ROUTINE || order == Kind.HAVEN
                     || order == Kind.PATROL && anchor == null) {
                 throw new IllegalArgumentException();
             }
             // An old manual formation is replaced by the connection's automatic team.
             if (order == Kind.FOLLOW && properties.containsKey("formationSlot")) order = Kind.RESUME;
+            var havenText = properties.getProperty("haven");
             return new State(profile(properties.getProperty("profile")), order, anchor,
-                    order == Kind.FOLLOW ? player(properties.getProperty("leader")) : null);
+                    order == Kind.FOLLOW ? player(properties.getProperty("leader")) : null,
+                    havenText == null ? null : Anchor.parse(havenText));
         } catch (IOException | IllegalArgumentException invalid) {
             LoginSession.event("ALIFE_CONTROL_REJECTED", "saved_state_invalid");
             return defaults;
@@ -268,6 +303,7 @@ final class ALifeControl implements AutoCloseable {
             properties.setProperty("profile", next.profile());
             properties.setProperty("order", next.order().name());
             if (next.anchor() != null) properties.setProperty("anchor", next.anchor().toString());
+            if (next.haven() != null) properties.setProperty("haven", next.haven().toString());
             if (next.leader() != null) properties.setProperty("leader", next.leader());
             try (var output = Files.newBufferedWriter(temporary)) { properties.store(output, null); }
             try {

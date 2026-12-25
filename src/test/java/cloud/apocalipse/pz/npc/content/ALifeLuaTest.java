@@ -168,19 +168,20 @@ class ALifeLuaTest {
                     return {id=id, identity="z:"..id, zombie=true, kind=kind, x=x, y=100, z=z}
                 end
                 local sample = observed(100,100,0,0.8,{
-                    contact(1,"CLIENT_ZOMBIE",100.1,0),
+                    contact(1,"CLIENT_ZOMBIE",110,0),
                     contact(2,"SERVER_ZOMBIE",100.1,1),
-                    contact(3,"SERVER_ZOMBIE",102,0),
+                    contact(3,"SERVER_ZOMBIE",109,0),
                     contact(4,"SERVER_ZOMBIE",100.8,0)
                 })
-                sample.meleeEquipped = true
+                sample.meleeEquipped, sample.asleep, sample.onFloor = true, false, false
                 brain.tick(1000, nil, nil)
                 assert(calls == 0)
                 brain.tick(1100, sample, 5)
                 assert(calls == 1 and selected == "z:4" and starts == 0)
                 accept = false
-                local state = brain.tick(1200, sample, 5)
-                assert(calls == 2 and state ~= nil and state.kind == "retreat" and starts == 1)
+                brain.tick(1200, sample, 5)
+                local state = brain.tick(1950, sample, 5)
+                assert(calls == 3 and state ~= nil and state.kind == "retreat" and starts == 1)
                 brain.close()
                 assert(#caught == 0, table.concat(caught, " | "))
                 return true
@@ -1266,6 +1267,152 @@ class ALifeLuaTest {
                 """, "durable-companion-dialogue"));
     }
 
+    @Test void meleeShoveUsesObservedStaggerForFootworkAndCanRetarget() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local motion, goal, shoved, struck = "idle", nil, nil, nil
+                local first = {kind="SERVER_ZOMBIE", zombie=true, identity="z:7:1", id=7,
+                    x=101, y=100.5, z=0, targetingActor=true}
+                local second = {kind="SERVER_ZOMBIE", zombie=true, identity="z:8:1", id=8,
+                    x=100, y=100.5, z=0, targetingActor=true}
+                local brain = create("advanced-melee",100.5,100.5,0,{
+                    start=function() return false end,
+                    startExact=function(x,y,z) goal=x; motion="running"; return true end,
+                    cancel=function() motion="idle"; return true end,
+                    status=function() return motion end,
+                    tacticalRoute=function() return true end,
+                    tacticalSight=function() return "clear" end,
+                    shove=function(identity) shoved=identity; return true end,
+                    melee=function(identity) struck=identity; return true end,
+                })
+                local function tick(ms,x,contacts,staggered)
+                    local sample=observed(x,100.5,0,1,contacts)
+                    sample.asleep,sample.onFloor,sample.meleeEquipped=false,false,true
+                    sample.staggered=staggered
+                    return brain.tick(ms,sample,5)
+                end
+                assert(tick(1000,100.5,{first}).intent=="melee_shove")
+                assert(shoved==first.identity and struck==nil and goal==nil)
+                first.staggered=true
+                assert(tick(1100,100.5,{first}).intent=="melee_footwork")
+                assert(goal==99.5)
+                motion="complete"
+                assert(tick(1200,100.8,{first,second}).intent=="melee_strike")
+                assert(struck==second.identity)
+                assert(tick(1300,100.8,{second},true).intent=="melee_staggered")
+                brain.close()
+                assert(#caught==0, table.concat(caught, " | "))
+                return true
+                """, "headless-advanced-melee"));
+    }
+
+    @Test void meleeEngagementEquipsApproachesStrikesAndYieldsToRetreat() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local motion, pendingReply, equipped = "idle", "running", false
+                local strikes, requests, goal = 0, 0, nil
+                local zombie = {kind="SERVER_ZOMBIE", zombie=true, identity="z:7:1", id=7,
+                    x=103.5, y=100.5, z=0, targetingActor=true}
+                local second = {kind="SERVER_ZOMBIE", zombie=true, identity="z:8:1", id=8,
+                    x=103.5, y=102.5, z=0}
+                local brain = create("melee-lifecycle",100.5,100.5,0,{
+                    start=function() motion="running"; return true end,
+                    startExact=function(x,y,z)
+                        goal={x=x,y=y,z=z}
+                        motion="running"
+                        return true
+                    end,
+                    cancel=function() motion="idle"; return true end,
+                    status=function() return motion end,
+                    tacticalRoute=function() return true end,
+                    tacticalSight=function() return "clear" end,
+                    outdoor=function(command)
+                        assert(command=="melee_equip")
+                        requests=requests+1
+                        return pendingReply
+                    end,
+                    melee=function(identity)
+                        assert(identity==zombie.identity)
+                        strikes=strikes+1
+                        return true
+                    end,
+                })
+                local function tick(ms,x,contacts)
+                    local sample=observed(x,100.5,0,1,contacts)
+                    sample.asleep,sample.onFloor,sample.meleeEquipped=false,false,equipped
+                    return brain.tick(ms,sample,5)
+                end
+                assert(tick(1000,100.5,{zombie}).intent=="melee_equip")
+                pendingReply="equipped"
+                assert(tick(1100,100.5,{zombie}).intent=="melee_equip" and goal==nil and strikes==0)
+                equipped=true
+                assert(tick(1200,100.5,{zombie}).intent=="melee_approach")
+                assert(goal.x==102.5 and goal.y==100.5 and requests==2)
+                assert(tick(1300,102.5,{zombie}).intent=="melee_ready" and strikes==0 and motion=="idle")
+                assert(tick(1400,102.5,{zombie}).intent=="melee_strike" and strikes==1)
+                local state=tick(1500,102.5,{zombie,second})
+                assert(state.intent=="retreat" and strikes==1, state.intent)
+                brain.close()
+                assert(#caught==0, table.concat(caught, " | "))
+                return true
+                """, "headless-melee-lifecycle"));
+    }
+
+    @Test void autonomousSupplyTripReturnsOnlyAfterObservedRelief() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local motion, goal, request, result = "idle"
+                local hasFood = false
+                local hungry = {hunger=60,thirst=10,fatigue=10}
+                local relieved = {hunger=25,thirst=10,fatigue=10}
+                local brain = create("auto-haven-fixture",100,100,0,{
+                    start=function(x,y,z) goal={x=x,y=y,z=z}; motion="running"; return true end,
+                    startExact=function() return false end,
+                    status=function() return motion end,
+                    cancel=function() motion="idle"; return true end,
+                    scavengeNeed=function(wish) if wish=="food" and not hasFood then return "eat" end end,
+                    selfCare=function(wish,safe) return safe and wish=="food" and hasFood end,
+                    requestContainer=function(intent) request=intent; return "1" end,
+                    containerResult=function() return result end,
+                    cancelContainer=function() end,
+                })
+                assert(brain.configureHaven({x=110,y=100,z=0}))
+                local view={sample="1",containers={{id="7",revision="2",x=100,y=100,z=0,
+                    explored=true,contentsComplete=true,items={{id="8",type="Base.CannedCornOpen",use="eat"}}}}}
+                local function tick(now,x,needs,world)
+                    return brain.tick(now, observed(x,100,0,1), 5, 10, 1, 0, 12, needs, world)
+                end
+                assert(tick(1000,100,hungry,view).intent=="scavenge_supplies")
+                assert(request=="take 7 2 8" and brain.status().autonomousRoutine=="scavenge")
+                result={operation="1",status="applied"}
+                hasFood=true
+                tick(1100,100,hungry)
+                assert(brain.status().routine=="none", "loot alone must not trigger the return")
+                tick(1200,100,nil)
+                assert(brain.status().routine=="none", "missing needs must not imply relief")
+                local state
+                for now=1300,1900,100 do state=tick(now,100,relieved) end
+                assert(state.intent=="activity_haven" and goal.x==110)
+                assert(brain.status().autonomousRoutine=="return_base")
+                motion="complete"
+                for now=2000,3900,100 do state=tick(now,109,relieved) end
+                assert(state.intent=="haven_idle" and brain.status().autonomousRoutine=="haven_idle",
+                    state.intent .. " / " .. brain.status().autonomousRoutine .. " / " .. brain.status().routineResult)
+                assert(brain.order("hold",{x=109,y=100,z=0}))
+                assert(tick(4000,109,relieved).intent=="hold_position")
+                assert(brain.status().autonomousRoutine=="none")
+                brain.close()
+                assert(#caught==0, table.concat(caught, " | "))
+                return true
+                """, "headless-autonomous-supply-trip"));
+    }
+
     @Test void havenRoutinesUseObservedMovementAndRespectInterruption() throws Exception {
         var lua = runtime();
         captureProtectedErrors(lua);
@@ -1393,6 +1540,98 @@ class ALifeLuaTest {
                 assert(#caught==0, table.concat(caught, " | "))
                 return true
                 """, "headless-fortification"));
+    }
+
+    @Test void autonomousExplorationChoosesALowerLandingAndYieldsToHold() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local scans, attempts, cancellations = 0, {}, 0
+                local motion = "idle"
+                local brain = create("downstairs-fixture",100,100,1,{
+                    start=function() return false end,
+                    startExact=function(x,y,z)
+                        if z ~= 0 then return false end
+                        attempts[#attempts+1] = x
+                        if x == 102.5 then return false end
+                        motion = "running"
+                        return true
+                    end,
+                    downstairsLandings=function()
+                        scans=scans+1
+                        return {{x=104.5,y=100.5,z=0},{x=102.5,y=100.5,z=0}}
+                    end,
+                    status=function() return motion end,
+                    cancel=function() motion="idle"; cancellations=cancellations+1; return true end,
+                })
+                brain.tick(1000, observed(100,100,1,1),5)
+                brain.tick(8999, observed(100,100,1,1),5)
+                assert(scans==0)
+                local state=brain.tick(9000, observed(100,100,1,1),5)
+                assert(state.intent=="explore_downstairs")
+                assert(scans==1 and attempts[1]==102.5 and attempts[2]==104.5)
+                assert(brain.tick(9100, observed(100,100,1,1),5).intent=="explore_downstairs")
+                assert(brain.order("hold", {x=100,y=100,z=1}))
+                brain.tick(9200, observed(100,100,1,1),5)
+                assert(cancellations==1 and scans==1)
+                assert(brain.order("resume"))
+                brain.tick(10000, observed(100,100,1,1),5)
+                assert(scans==1, "interrupted landings must respect the retry interval")
+                assert(brain.tick(41000, observed(100,100,1,1),5).intent=="explore_downstairs")
+                assert(scans==2)
+                motion = "complete"
+                brain.tick(41200, observed(104.5,100.5,0,1),5)
+                brain.tick(72000, observed(104.5,100.5,0,1),5)
+                assert(scans==2, "ground floor exploration must not scan for basement stairs")
+                brain.close()
+                assert(#caught==0, table.concat(caught, " | "))
+                return true
+                """, "headless-downstairs-exploration"));
+    }
+
+    @Test void detachedVehicleRoutineWaitsForAuthorityAndSuppressesWalkingWhileSeated() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local seated, operation, reply, walks = false, nil, "running", 0
+                local brain = create("vehicle-fixture",100,100,0,{
+                    start=function() walks=walks+1; return false end,
+                    status=function() return "idle" end,
+                    cancel=function() return true end,
+                    vehicleSeated=function() return seated end,
+                    outdoor=function(kind, x, y, z, seq)
+                        assert(z==0 and seq>0)
+                        operation=kind
+                        return reply
+                    end,
+                })
+                local function advance(first, last)
+                    for now=first,last,50 do brain.tick(now, observed(100,100,0,1),5) end
+                end
+                advance(1000,1000)
+                assert(brain.routine("vehicle_enter",{x=101.5,y=100.5,z=0}))
+                advance(1050,1400)
+                assert(operation=="vehicle_enter" and brain.status().routineResult=="none")
+                seated, reply, walks = true, "boarded", 0
+                advance(1450,1850)
+                assert(brain.status().routineResult=="boarded")
+                reply="running"
+                assert(brain.routine("vehicle_drive",{x=106.5,y=100.5,z=0}))
+                advance(1900,2250)
+                assert(operation=="vehicle_drive" and walks==0)
+                reply="failed"
+                advance(2300,2550)
+                assert(brain.status().routineResult=="failed")
+                reply="exited"
+                assert(brain.routine("vehicle_exit",{x=100.5,y=100.5,z=0}))
+                advance(2600,2950)
+                assert(operation=="vehicle_exit" and brain.status().routineResult=="exited")
+                brain.close()
+                assert(#caught==0, table.concat(caught, " | "))
+                return true
+                """, "headless-vehicle"));
     }
 
     @Test void fullLoopCancelsOrdersAndSettlesFailedRoutes() throws Exception {

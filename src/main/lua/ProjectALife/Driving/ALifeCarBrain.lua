@@ -112,6 +112,20 @@ function B.sirenCount(id, now)
     return near
 end
 
+local detachedSeats = {vehicle_enter=0, vehicle_passenger=1}
+
+function B.detachedOperation(id)
+    return detachedSeats[id] ~= nil or id == "vehicle_exit" or id == "vehicle_drive"
+end
+
+function B.detached(request, id, anchor, sequence, seated)
+    if detachedSeats[id] ~= nil and not seated then
+        local action = B.requestedBoard({want="routine"}, {inCar=seated})
+        if action ~= "board" then return "failed" end
+    end
+    return request(id, anchor.x, anchor.y, anchor.z, sequence)
+end
+
 function B.usable(f)
     if f.burnt == true or f.disabled == true then return false end
     local fuel = f.fuelPct
@@ -179,6 +193,11 @@ function B.decideOutside(row, f, now)
     return action, why
 end
 
+function B.requestedBoard(row, f)
+    if f.inCar == true then return "seated", "already_in" end
+    if row.want ~= nil then return "board", row.want end
+end
+
 function B.decideOutsideRaw(row, f, now)
     local c = B.settings
     if f.inCar == true then return "seated", "already_in" end
@@ -203,7 +222,8 @@ function B.decideOutsideRaw(row, f, now)
     local crowd = math.max(B.num(f.siege, 0), B.num(f.crowd, 0))
     local threat = crowd > 0 or B.num(f.hostiles, 0) > 0 or f.noted == true
     if crowd >= c.fleeCrowd or B.num(f.hits, 0) >= c.fleeHits then return "board", "flee" end
-    if row.want ~= nil then return "board", row.want end
+    local requested, reason = B.requestedBoard(row, f)
+    if requested ~= nil then return requested, reason end
     if threat then
         row.clearSince = nil
         return nil

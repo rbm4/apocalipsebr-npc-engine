@@ -59,6 +59,31 @@ local function spawnZombie(melee)
     error("No clear fixture zombie square")
 end
 
+local function advancedIdentity(body)
+    return "z:" .. body:getOnlineID() .. ":" .. body:getID()
+end
+
+local function advanceZombie(body, x, y)
+    local square = assert(getCell():getGridSquare(math.floor(x), math.floor(y), fixture.actor:getZi()))
+    local previous = body:getCurrentSquare()
+    if previous and previous ~= square then previous:getMovingObjects():remove(body) end
+    body:setLastX(body:setNextX(body:setX(x)))
+    body:setLastY(body:setNextY(body:setY(y)))
+    body:setCurrentSquare(square)
+    if not square:getMovingObjects():contains(body) then square:getMovingObjects():add(body) end
+    body:setTarget(fixture.actor)
+end
+
+local function advancedZombie(dx, dy, distance)
+    local actor = assert(fixture.actor)
+    local x, y, z = actor:getX() + dx * distance, actor:getY() + dy * distance, actor:getZi()
+    local body = assert(addZombiesInOutfit(math.floor(x), math.floor(y), z, 1, "Generic01", 50):get(0))
+    body:setUseless(true)
+    body:setHealth(10)
+    advanceZombie(body, x, y)
+    return body
+end
+
 if action == "bind" then
     fixture.actor = assert(findActor(arguments), "No companion on its admission square")
     print("NPC_FIXTURE_ACTION_ACTOR " .. fixture.actor:getOnlineID())
@@ -92,6 +117,68 @@ elseif action == "inspect-care" then
 elseif action == "inspect-needs" then
     local row = assert(ModData.get("ApocBR.CompanionNeeds.v1")["companion.fixture-one"])
     print("NPC_FIXTURE_NEEDS " .. row.hunger .. " " .. row.thirst .. " " .. row.fatigue .. " " .. row.stress)
+elseif action == "advanced-melee-stage" then
+    local actor = assert(fixture.actor)
+    local pistol = assert(actor:getPrimaryHandItem())
+    assert(pistol:getFullType() == "Base.Pistol")
+    local crowbar = assert(actor:getInventory():getFirstTypeRecurse("Base.Crowbar"))
+    actor:getInventory():Remove(crowbar)
+    assert(actor:getCurrentSquare():SpawnWorldInventoryItem(crowbar, .5, .5, 0, true))
+    local cell, x, y, z = getCell(), actor:getXi(), actor:getYi(), actor:getZi()
+    local dx, dy
+    for _, step in ipairs({{1,0},{0,1},{-1,0},{0,-1}}) do
+        local open, previous = true, cell:getGridSquare(x - 2 * step[1], y - 2 * step[2], z)
+        for i = -1, 3 do
+            local square = cell:getGridSquare(x + i * step[1], y + i * step[2], z)
+            if not previous or not square or not square:isFree(false) or square:HasStairs()
+                    or previous:testCollideAdjacentAdvanced(step[1],step[2],0,false) then
+                open = false
+                break
+            end
+            previous = square
+        end
+        if open then dx, dy = step[1], step[2]; break end
+    end
+    assert(dx, "No open lane for advanced melee and retreat")
+    local first = advancedZombie(dx, dy, 1.4)
+    local state = {dx=dx,dy=dy,first=first,phase="switch"}
+    fixture.advanced = state
+    local function advanceDuel()
+        if state.phase == "switch" then
+            first:setTarget(actor)
+            local equipped = actor:getPrimaryHandItem()
+            if equipped and equipped:getFullType() == "Base.Crowbar" then
+                state.x, state.y = actor:getX(), actor:getY()
+                advanceZombie(first, state.x + dx * .45, state.y + dy * .45)
+                state.phase = "shove"
+                print("NPC_FIXTURE_ADVANCED_SWITCH " .. equipped:getFullType())
+            end
+        elseif state.phase == "shove" then
+            if first:isStaggerBack() then
+                state.phase = "footwork"
+                print("NPC_FIXTURE_ADVANCED_STAGGER " .. advancedIdentity(first) .. " " .. first:getHealth())
+            else
+                first:setTarget(actor)
+            end
+        elseif state.phase == "footwork" then
+            local backstep = (state.x - actor:getX()) * dx + (state.y - actor:getY()) * dy
+            if backstep >= .65 then
+                state.second = advancedZombie(dx, dy, .8)
+                first:removeFromWorld()
+                first:removeFromSquare()
+                state.phase = "retarget"
+                Events.OnTick.Remove(advanceDuel)
+                print("NPC_FIXTURE_ADVANCED_REPLACEMENT " .. advancedIdentity(state.second) .. " " .. backstep)
+            end
+        end
+    end
+    Events.OnTick.Add(advanceDuel)
+    print("NPC_FIXTURE_ADVANCED_READY " .. advancedIdentity(first))
+elseif action == "advanced-melee-crowd" then
+    local state = assert(fixture.advanced)
+    assert(state.phase == "retarget" and state.second:getHealth() < 10, "Replacement zombie was not struck")
+    state.crowd = {advancedZombie(state.dx, state.dy, 1.8), advancedZombie(state.dx, state.dy, 2.8)}
+    print("NPC_FIXTURE_ADVANCED_CROWD " .. advancedIdentity(state.crowd[1]) .. " " .. advancedIdentity(state.crowd[2]))
 elseif action == "melee" then
     local zombie = spawnZombie(true)
     local before = zombie:getHealth()
@@ -248,24 +335,41 @@ elseif action == "explore-state" then
 elseif action == "explore-stock" then
     fixture.exploreSupply = assert(fixture.worldContainer:AddItem("Base.Bandage"))
     print("NPC_FIXTURE_EXPLORE_STOCKED " .. fixture.exploreSupply:getID())
-elseif action == "world-stage" or action == "world-stage-unopened" or action == "world-stage-scavenge" then
+elseif action == "world-stage" or action == "world-stage-unopened" or action == "world-stage-scavenge"
+        or action == "world-stage-autonomous-food" then
     local actor, cell = assert(fixture.actor), getCell()
     local x, y, z = actor:getXi(), actor:getYi(), actor:getZi()
     local square = actor:getCurrentSquare()
-    if action == "world-stage-scavenge" then
+    local haven
+    if action == "world-stage-scavenge" or action == "world-stage-autonomous-food" then
+        local function walkableEnd(dx, dy, length)
+            local previous = actor:getCurrentSquare()
+            for distance = 1, length do
+                local nextSquare = cell:getGridSquare(x + distance * dx, y + distance * dy, z)
+                if not nextSquare or not nextSquare:isFree(true) or nextSquare:HasStairs()
+                        or previous:testCollideAdjacentAdvanced(dx, dy, 0, false) then return nil end
+                previous = nextSquare
+            end
+            return previous
+        end
+
         square = nil
         for _, step in ipairs({{1,0},{0,1},{-1,0},{0,-1}}) do
-            local previous = actor:getCurrentSquare()
-            for distance = 1, 3 do
-                local nextSquare = cell:getGridSquare(x + distance * step[1], y + distance * step[2], z)
-                if not nextSquare or not nextSquare:isFree(true) or nextSquare:HasStairs()
-                        or previous:testCollideAdjacentAdvanced(step[1], step[2], 0, false) then break end
-                previous = nextSquare
-                if distance == 3 then square = nextSquare end
+            local dx, dy = step[1], step[2]
+            local target = walkableEnd(dx, dy, 3)
+            if target and action == "world-stage-scavenge" then
+                square = target
+                break
             end
-            if square then break end
+            if target then
+                haven = walkableEnd(-dx, -dy, 2) or walkableEnd(-dy, dx, 3) or walkableEnd(dy, -dx, 3)
+                if haven then
+                    square = target
+                    break
+                end
+            end
         end
-        assert(square, "No clear three-tile scavenging approach")
+        assert(square, "No clear scavenging approach and required haven tile")
     end
     if action == "world-stage" and not square:getRoomDef() then
         for _, offset in ipairs({{1,0},{0,1},{-1,0},{0,-1}}) do
@@ -292,7 +396,11 @@ elseif action == "world-stage" or action == "world-stage-unopened" or action == 
             end
         end)
     end
-    print("NPC_FIXTURE_WORLD_READY " .. square:getRoomIDString())
+    if haven then
+        print("NPC_FIXTURE_AUTONOMOUS_HAVEN " .. haven:getX() .. "," .. haven:getY() .. "," .. haven:getZ())
+    else
+        print("NPC_FIXTURE_WORLD_READY " .. square:getRoomIDString())
+    end
 elseif action == "scavenge-wound" then
     local part = fixture.actor:getBodyDamage():getBodyParts():get(0)
     part:setScratched(true, true)
@@ -325,7 +433,8 @@ elseif action == "scavenge-supply-state" then
         end
         return count
     end
-    print("NPC_FIXTURE_SCAVENGE_SUPPLY " .. occurrences(container)
+    local marker = arguments == "consumed" and "SCAVENGE_SUPPLY_CONSUMED" or "SCAVENGE_SUPPLY"
+    print("NPC_FIXTURE_" .. marker .. " " .. occurrences(container)
         .. " " .. occurrences(inventory) .. " " .. (fluid and fluid:getAmount() or -1))
 elseif action == "scavenge-state" then
     local actor, container = fixture.actor, fixture.worldContainer
@@ -373,6 +482,87 @@ elseif action == "inspect-firearm" then
         .. " " .. tostring(weapon:isRoundChambered()) .. " " .. tostring(inventory:getItemWithID(magazine:getID()) ~= nil)
         .. " " .. tostring(fixture.actor:isAiming())
         .. " " .. (fixture.zombie and fixture.zombie:getHealth() or -1))
+elseif action == "vehicle-setup" then
+    local driverId, dx, dy, dz, passengerId, px, py, pz =
+        string.match(arguments, "^(%S+) (%S+) (%S+) (%S+) (%S+) (%S+) (%S+) (%S+)$")
+    local driver = assert(findActor(table.concat({driverId, dx, dy, dz}, " ")), "Driver fixture actor missing")
+    local passenger = assert(findActor(table.concat({passengerId, px, py, pz}, " ")), "Passenger fixture actor missing")
+    assert(driver ~= passenger and driver:getZi() == 0 and passenger:getZi() == 0)
+    local cell = getCell()
+    local function clear(x, y)
+        local square = cell:getGridSquare(x, y, 0)
+        return square and square:isOutside() and square:TreatAsSolidFloor()
+            and not square:isSolid() and square:isFree(false) and not square:getVehicleContainer()
+    end
+    local car
+    for radius = 0, 11 do
+        for ox = -radius, radius do
+            for oy = -radius, radius do
+                if not car and math.max(math.abs(ox), math.abs(oy)) == radius then
+                    local x, y = driver:getXi() + ox, driver:getYi() + oy
+                    for _, axes in ipairs({{IsoDirections.N, 2, 8}, {IsoDirections.W, 8, 2}}) do
+                        local open = true
+                        for tx = x - axes[2], x + axes[2] do
+                            for ty = y - axes[3], y + axes[3] do
+                                if not clear(tx, ty) then open = false end
+                            end
+                        end
+                        if open then
+                            local candidate = addVehicleDebug("Base.CarNormal", axes[1], 0, cell:getGridSquare(x,y,0))
+                            if candidate and getVehicleById(candidate:getId()) == candidate then
+                                car = candidate
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if car then break end
+    end
+    assert(car, "No open vehicle fixture lane within reach of the companions")
+    assert(car:isOperational() and car:isSeatInstalled(0) and car:isSeatInstalled(1), "Fixture car is unusable")
+    local tank = assert(car:getPartById("GasTank"))
+    tank:setContainerContentAmount(tank:getContainerCapacity())
+    car:setLocked(false)
+    car:engineDoRunning()
+    assert(car:isEngineRunning(), "Fixture engine did not start")
+
+    local function stageAtDoor(actor, seat)
+        -- Native outside position includes the script's interaction area when one is present.
+        car:setCharacterPosition(actor, seat, "outside")
+        local previous = actor:getCurrentSquare()
+        local square = assert(cell:getGridSquare(actor:getXi(), actor:getYi(), actor:getZi()))
+        if previous and previous ~= square then previous:getMovingObjects():remove(actor) end
+        actor:setCurrentSquare(square)
+        if not square:getMovingObjects():contains(actor) then square:getMovingObjects():add(actor) end
+        actor:setNextX(actor:getX())
+        actor:setNextY(actor:getY())
+    end
+
+    stageAtDoor(driver, 0)
+    stageAtDoor(passenger, 1)
+    local x, y = car:getX(), car:getY()
+    local forward = car:getForwardVector(Vector3f.new())
+    fixture.vehicle = {car=car, driver=driver, passenger=passenger, x=x, y=y}
+    print("NPC_FIXTURE_VEHICLE_READY " .. math.floor(x) .. "," .. math.floor(y) .. ",0 "
+        .. math.floor(x + forward:x() * 6) .. "," .. math.floor(y + forward:z() * 6) .. ",0")
+elseif action == "vehicle-state" then
+    local v = assert(fixture.vehicle)
+    local car, driver, passenger = v.car, v.driver, v.passenger
+    local dx, dy = car:getX() - v.x, car:getY() - v.y
+    local function near(body)
+        local ox, oy = body:getX() - car:getX(), body:getY() - car:getY()
+        return ox * ox + oy * oy < 9
+    end
+    print("NPC_FIXTURE_VEHICLE_" .. arguments .. " "
+        .. tostring(car:getCharacter(0) == driver and driver:getVehicle() == car) .. " "
+        .. tostring(car:getCharacter(1) == passenger and passenger:getVehicle() == car) .. " "
+        .. tostring(car:getCharacter(0) == nil and driver:getVehicle() == nil) .. " "
+        .. tostring(car:getCharacter(1) == nil and passenger:getVehicle() == nil) .. " "
+        .. math.sqrt(dx * dx + dy * dy) .. " " .. math.abs(car:getCurrentSpeedKmHour()) .. " "
+        .. tostring(near(driver) and near(passenger)) .. " "
+        .. math.floor(car:getX()) .. "," .. math.floor(car:getY()) .. ",0")
 elseif action == "fortify-setup" then
     local actor, best, bestDistance = assert(fixture.actor), nil, math.huge
     for dy = -12, 12 do

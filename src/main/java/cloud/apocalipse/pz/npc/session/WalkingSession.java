@@ -3,6 +3,7 @@ package cloud.apocalipse.pz.npc.session;
 import cloud.apocalipse.pz.agent.features.npc.movement.MovementGrid;
 import cloud.apocalipse.pz.agent.features.npc.movement.MovementPrediction;
 import cloud.apocalipse.pz.locomotion.NativeHumanStride;
+import cloud.apocalipse.pz.locomotion.HumanStairGeometry;
 import cloud.apocalipse.pz.agent.features.npc.walking.WalkingPattern;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.PathTarget;
 import cloud.apocalipse.pz.npc.transport.MovementTransport;
@@ -62,9 +63,56 @@ final class WalkingSession implements AutoCloseable {
     private static final double COMPANION_LEAD = 0.65;
     private Wire.Gait companionGait = Wire.Gait.WALK;
     private static final long PUBLICATION_NANOS = 100_000_000L;
+    private HumanStairGeometry stairFlight;
+    private PathTarget floorGoal;
+    private boolean stairAscending, onStairs;
+    private float stairProgress;
+    private Wire.Gait floorGait;
+
+    /** Plan a flat approach to a validated flight, retaining the requested floor goal. */
+    boolean startAcrossFloors(double x, double y, int z, Wire.Gait gait) {
+        if (moving() || !Double.isFinite(x) || !Double.isFinite(y) || Math.abs(z - actor.getZi()) > 8
+                || Math.hypot(x - actor.getX(), y - actor.getY()) > 24) return false;
+        if (z == actor.getZi()) return false;
+        boolean up = z > actor.getZi();
+        HumanStairGeometry best = null;
+        double bestCost = Double.POSITIVE_INFINITY;
+        int cx = (int)Math.floor(actor.getX()), cy = (int)Math.floor(actor.getY()), floor = actor.getZi();
+        for (int sx = cx - 24; sx <= cx + 24; sx++) {
+            for (int sy = cy - 24; sy <= cy + 24; sy++) {
+                var flight = HumanStairGeometry.atTop(cell, cell.getGridSquare(sx, sy, up ? floor : floor - 1));
+                if (flight == null) continue;
+                int entry = up ? 0 : 4, exit = up ? 4 : 0;
+                double cost = Math.hypot(flight.squareX(entry) - cx, flight.squareY(entry) - cy)
+                        + Math.hypot(flight.squareX(exit) - x, flight.squareY(exit) - y);
+                if (cost >= bestCost) continue;
+                var entryTarget = new PathTarget(flight.squareX(entry), flight.squareY(entry));
+                if (!canReach(entryTarget)) continue;
+                best = flight;
+                bestCost = cost;
+            }
+        }
+        if (best == null) return false;
+        int entry = up ? 0 : 4;
+        start(new PathTarget(best.squareX(entry), best.squareY(entry)), gait);
+        stairFlight = best;
+        stairAscending = up;
+        floorGoal = new PathTarget((int)Math.floor(x), (int)Math.floor(y));
+        floorGoalZ = z;
+        floorGait = gait;
+        return true;
+    }
+
+    private int floorGoalZ;
+    boolean crossingStairs() { return onStairs; }
 
     WalkingSession(IsoCell cell, String username, CharacterAdmission.Spawn spawn,
             CharacterAdmission.Profile profile, PathTarget target) throws IOException {
+        this(cell, username, spawn, profile, target, 0);
+    }
+
+    WalkingSession(IsoCell cell, String username, CharacterAdmission.Spawn spawn,
+            CharacterAdmission.Profile profile, PathTarget target, int slot) throws IOException {
         this.cell = cell;
         this.target = target;
         Core.soundDisabled = true;
@@ -74,7 +122,7 @@ final class WalkingSession implements AutoCloseable {
             BeardStyles.init();
             PopTemplateManager.instance.init();
         }
-        LuaEventManager.triggerEvent("OnGameBoot");
+        if (slot == 0) LuaEventManager.triggerEvent("OnGameBoot");
         actor = new IsoPlayer(cell);
         try {
             actor.load(profile.data(), profile.version());
@@ -85,8 +133,9 @@ final class WalkingSession implements AutoCloseable {
             if (!walkable(actor.getCurrentSquare()) || actor.isDead() || actor.isOnFloor() || actor.isAsleep()) {
                 throw new IOException("Admitted profile is not standing on a supported streamed floor");
             }
-            IsoPlayer.players[0] = actor;
-            IsoPlayer.setInstance(actor);
+            actor.playerIndex = slot;
+            IsoPlayer.players[slot] = actor;
+            if (slot == 0) IsoPlayer.setInstance(actor);
             GameClient.IDToPlayerMap.put(spawn.onlineId(), actor);
             from = tile(actor.getX(), actor.getY());
             update.player.set(actor);
@@ -274,9 +323,18 @@ final class WalkingSession implements AutoCloseable {
     void cancel() {
         route.clear();
         waitingDoor = null;
+        if (onStairs) {
+            floorGoal = null;
+            stairAscending = stairProgress >= 2;
+            stopCompanionStride();
+            return;
+        }
         target = null;
         finished = true;
         awaitingCorner = false;
+        stairFlight = null;
+        floorGoal = null;
+        onStairs = false;
         stopCompanionStride();
         actor.setMoving(false);
     }
@@ -343,6 +401,10 @@ final class WalkingSession implements AutoCloseable {
         float elapsed = companionStepTime == 0 ? 0.05F : (float)Math.clamp((now - companionStepTime) / 1e9, 0, 0.15);
         companionStepTime = now;
         if (awaitingCorner) return;
+        if (stairFlight != null && (onStairs || from.equals(new Tile(target.x(), target.y())))) {
+            tickStairs(transport, elapsed);
+            return;
+        }
         if (route.isEmpty()) {
             Tile destination = new Tile(target.x(), target.y());
             if (from.equals(destination)) { finish(transport, "WALK_ARRIVED"); return; }
@@ -400,7 +462,11 @@ final class WalkingSession implements AutoCloseable {
             from = route.removeFirst();
             LoginSession.event("WALK_TILE", from.x() + " " + from.y());
             remaining -= step;
-            if (route.isEmpty()) { finish(transport, "WALK_ARRIVED"); return; }
+            if (route.isEmpty()) {
+                if (stairFlight != null) publishCompanionProgress(transport, now, true, speed);
+                else finish(transport, "WALK_ARRIVED");
+                return;
+            }
             Tile following = route.getFirst();
             if (next.x() - previous.x() != following.x() - next.x() || next.y() - previous.y() != following.y() - next.y()) {
                 // Preserve the exact corner in the authoritative stream; never coalesce across a turn.
@@ -413,6 +479,72 @@ final class WalkingSession implements AutoCloseable {
             }
         }
         publishCompanionProgress(transport, now, force, speed);
+    }
+
+    private void tickStairs(MovementTransport transport, float elapsed) throws IOException {
+        if (actor.getX() != acknowledgedX || actor.getY() != acknowledgedY) {
+            if (publishedX != actor.getX() || publishedY != actor.getY()) {
+                sendPrediction(transport, true, 2, 0);
+                publishedX = actor.getX();
+                publishedY = actor.getY();
+            }
+            return;
+        }
+        if (!onStairs) {
+            companionPace(Wire.Gait.WALK);
+            int entry = stairAscending ? 0 : 4;
+            float entryX = stairFlight.squareX(entry) + .5F;
+            float entryY = stairFlight.squareY(entry) + .5F;
+            float dx = entryX - actor.getX(), dy = entryY - actor.getY();
+            float distance = (float)Math.hypot(dx, dy);
+            if (distance > .001F) {
+                float fraction = Math.min(1, 2 * elapsed / distance);
+                actor.setDirectionAngle((float)Math.toDegrees(Math.atan2(dy, dx)));
+                setPosition(actor.getX() + dx * fraction, actor.getY() + dy * fraction, actor.getZ());
+                sendPrediction(transport, true, 2, 0);
+                publishedX = actor.getX();
+                publishedY = actor.getY();
+                return;
+            }
+            onStairs = true;
+            stairProgress = stairAscending ? 0 : 4;
+        }
+        float end = stairAscending ? 4 : 0;
+        if (stairProgress == end) {
+            onStairs = false;
+            stairFlight = null;
+            PathTarget goal = floorGoal;
+            int goalZ = floorGoalZ;
+            Wire.Gait gait = floorGait;
+            floorGoal = null;
+            if (goal == null) {
+                finish(transport, "WALK_BLOCKED");
+                return;
+            }
+            from = tile(actor.getX(), actor.getY());
+            route.clear();
+            target = null;
+            if (actor.getZi() != goalZ) {
+                if (!startAcrossFloors(goal.x(), goal.y(), goalZ, gait)) finish(transport, "WALK_BLOCKED");
+            } else {
+                start(goal, gait);
+            }
+            return;
+        }
+        float step = Math.min(.15F, 2 * elapsed);
+        float next = stairAscending ? Math.min(end, stairProgress + step) : Math.max(end, stairProgress - step);
+        var position = stairFlight.position(cell, next);
+        if (position == null) {
+            finish(transport, "WALK_BLOCKED");
+            return;
+        }
+        actor.setDirectionAngle((float)Math.toDegrees(Math.atan2(
+                stairFlight.dy() * (stairAscending ? 1 : -1), stairFlight.dx() * (stairAscending ? 1 : -1))));
+        setPosition(position.x(), position.y(), position.z(), position.square());
+        stairProgress = next;
+        sendPrediction(transport, true, 2, 0);
+        publishedX = actor.getX();
+        publishedY = actor.getY();
     }
 
     private void face(Tile destination) {
@@ -512,7 +644,10 @@ final class WalkingSession implements AutoCloseable {
     }
 
     private void setPosition(float x, float y, float z) {
-        var next = cell.getGridSquare(x, y, z);
+        setPosition(x, y, z, cell.getGridSquare(x, y, z));
+    }
+
+    private void setPosition(float x, float y, float z, IsoGridSquare next) {
         var previous = actor.getCurrentSquare();
         if (previous != next && previous != null) {
             previous.getMovingObjects().remove(actor);
@@ -622,6 +757,9 @@ final class WalkingSession implements AutoCloseable {
         waitingDoor = null;
         finished = true;
         awaitingCorner = false;
+        stairFlight = null;
+        floorGoal = null;
+        onStairs = false;
         stopCompanionStride();
         this.outcome = outcome;
     }
@@ -638,9 +776,9 @@ final class WalkingSession implements AutoCloseable {
         cell.getObjectList().remove(actor);
         cell.getAddList().remove(actor);
         GameClient.IDToPlayerMap.remove(actor.getOnlineID(), actor);
-        if (IsoPlayer.players[0] == actor) {
-            IsoPlayer.players[0] = null;
-            IsoPlayer.setInstance(null);
+        if (IsoPlayer.players[actor.playerIndex] == actor) {
+            IsoPlayer.players[actor.playerIndex] = null;
+            if (IsoPlayer.getInstance() == actor) IsoPlayer.setInstance(IsoPlayer.players[0]);
         }
     }
 

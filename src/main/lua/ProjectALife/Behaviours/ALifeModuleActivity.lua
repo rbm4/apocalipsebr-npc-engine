@@ -47,6 +47,21 @@ end
 
 function Activity.evaluate(actor, shell, context)
     local memory = actor.memory
+    if context.activityHaven ~= nil then
+        -- Detached shells can travel to a supplied haven. The remote haven
+        -- path has no inventory, camp rendering or native animation effects.
+        local id = type(memory) == "table" and memory.activityId or nil
+        if context.threat ~= nil or (id ~= "return_base" and id ~= "haven_idle" and id ~= "fish" and id ~= "hunt"
+            and id ~= "fortify") then
+            return nil
+        end
+        if (id == "fish" or id == "hunt" or id == "fortify") and context.activityOutdoor == nil then return nil end
+        if context.activityHaven(actor) == nil then return nil end
+        local handler = id == "fortify" and ProjectALife.ModuleFortify.detached or Activity.handlers[id]
+        local state = handler(actor, shell, context)
+        if state ~= nil then return state end
+        return {kind="idle", intent="activity_haven_wait", cooldownUntilMs=context.now + 500}
+    end
     local animations = ProjectALife.Animations
     if Activity.hunting[shell] ~= nil and (type(memory) ~= "table" or memory.activityId ~= "hunt"
             or not Hunt.liveEnabled() or context.threat ~= nil or not Activity.drives(shell)) then
@@ -91,7 +106,25 @@ function Activity.fishCancel(actor, context)
     return Activity.report(actor, context, "done")
 end
 
+local function outdoor(actor, shell, context, kind, here)
+    local post = context.activityHaven(actor).depot
+    if not Fish.atPost({lifecycle="active", worldPosition=here}, post)
+        or math.floor(here.x) ~= math.floor(post.x) or math.floor(here.y) ~= math.floor(post.y) then
+        return context.startMovement(actor, shell, post, "activity_" .. kind, {
+            exact=true, pace="walk", timeoutMs=15000, doorsOnly=true, tolerance=0.55,
+        })
+    end
+    local result = context.activityOutdoor(kind, post.x, post.y, post.z, actor.memory.activitySeq)
+    if result ~= nil and result ~= "running" then Activity.report(actor, context, result) end
+    local intent = kind == "fish" and "fishing" or "hunting"
+    context.setActivity(actor, "idle", intent)
+    return {kind="idle", intent=intent, cooldownUntilMs=context.now + 250}
+end
+
 function Activity.fish(actor, shell, context)
+    if context.activityOutdoor ~= nil then
+        return outdoor(actor, shell, context, "fish", {x=shell:getX(), y=shell:getY(), z=shell:getZ()})
+    end
     local animations = ProjectALife.Animations
     if not Fish.enabled() or Activity.fishNoticed(actor, shell, context) then
         if animations ~= nil and type(animations.isFishing) == "function" and animations.isFishing(shell)
@@ -135,7 +168,8 @@ end
 
 Activity.handlers.fish = Activity.fish
 
-function Activity.haven(actor)
+function Activity.haven(actor, context)
+    if context ~= nil and context.activityHaven ~= nil then return context.activityHaven(actor) end
     local havens = ProjectALife.Havens
     local found = havens ~= nil and type(havens.of) == "function" and havens.of(actor.memory.havenId) or nil
     if found ~= nil then return found end
@@ -155,7 +189,7 @@ function Activity.remoteHaven(actor)
 end
 
 function Activity.returnBase(actor, shell, context)
-    local haven = Activity.haven(actor)
+    local haven = Activity.haven(actor, context)
     if haven == nil then
         Activity.report(actor, context, "failed")
         return nil
@@ -200,7 +234,7 @@ end
 Activity.handlers.return_base = Activity.returnBase
 
 function Activity.havenIdle(actor, shell, context)
-    local haven = Activity.haven(actor)
+    local haven = Activity.haven(actor, context)
     if haven == nil then
         Activity.report(actor, context, "failed")
         return nil
@@ -272,6 +306,7 @@ function Activity.huntReload(state, shell, gun, now)
 end
 
 function Activity.hunt(actor, shell, context)
+    if context.activityOutdoor ~= nil then return outdoor(actor, shell, context, "hunt", Hunt.point(shell)) end
     if context.threat ~= nil or not Hunt.liveEnabled() then return nil end
     local memory = actor.memory
     local stateRecord = type(memory.activityState) == "table" and memory.activityState.activity or nil

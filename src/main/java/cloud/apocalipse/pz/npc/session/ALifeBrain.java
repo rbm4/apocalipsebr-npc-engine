@@ -9,6 +9,7 @@ import cloud.apocalipse.pz.companion.SelfCareWire;
 import cloud.apocalipse.pz.companion.MeleeWire;
 import cloud.apocalipse.pz.companion.FirearmWire;
 import cloud.apocalipse.pz.companion.Wire;
+import cloud.apocalipse.pz.companion.ModWire;
 import cloud.apocalipse.pz.npc.bootstrap.ConnectionConfig.PathTarget;
 import cloud.apocalipse.pz.npc.content.ALifeLua;
 import cloud.apocalipse.pz.npc.transport.MovementTransport;
@@ -18,6 +19,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.function.Predicate;
+import java.util.function.IntFunction;
 import se.krka.kahlua.vm.JavaFunction;
 import se.krka.kahlua.vm.KahluaTable;
 import zombie.GameTime;
@@ -39,7 +41,7 @@ final class ALifeBrain implements AutoCloseable {
     private final KahluaTable runtime;
     private final ALifeSelfCare selfCare;
     private final long started = System.nanoTime();
-    private final int floor;
+    private int floor;
     private boolean routeActive;
     private boolean stopRequested;
     private Double requestedFacing;
@@ -86,13 +88,44 @@ final class ALifeBrain implements AutoCloseable {
     private byte[] firearmMirrorMagazineBytes;
     private int firearmMirrorActorInstance;
 
-    ALifeBrain(WalkingSession walking) throws IOException {
+    private ModWire.Command dialogue;
+    private volatile ModWire.Command outdoor;
+    private long outdoorSequence;
+    private String outdoorPhase;
+    private String outdoorResult;
+
+    ALifeBrain(WalkingSession walking, ALifeMemory memory) throws IOException {
         this.walking = walking;
         var actor = walking.actor();
         selfCare = new ALifeSelfCare(actor.getOnlineID());
         floor = actor.getZi();
         lua = new ALifeLua(Path.of("stdlib.lua"));
         var callbacks = lua.table();
+        callbacks.rawset("outdoor", (JavaFunction) (frame, count) -> frame.push(count == 5
+                && frame.get(0) instanceof String kind && frame.get(1) instanceof Double x
+                && frame.get(2) instanceof Double y && frame.get(3) instanceof Double z
+                && frame.get(4) instanceof Double sequence ? outdoor(kind, x, y, z, sequence.longValue()) : "failed"));
+        callbacks.rawset("cancelOutdoor", (JavaFunction) (frame, count) -> {
+            outdoor = null;
+            outdoorResult = null;
+            outdoorSequence = 0;
+            outdoorPhase = null;
+            return 0;
+        });
+        callbacks.rawset("hasModule", (JavaFunction) (frame, count) ->
+                frame.push(count == 1 && frame.get(0) instanceof String path
+                        && path.matches("ProjectALife/Talk/Data/ALifeDialogue_[A-Za-z0-9_]+")
+                        && ALifeLua.class.getResource("/lua/" + path + ".lua") != null));
+        callbacks.rawset("knows", (JavaFunction) (frame, count) ->
+                frame.push(count == 1 && frame.get(0) instanceof String key && memory.knows(key)));
+        callbacks.rawset("remember", (JavaFunction) (frame, count) -> {
+            try {
+                return frame.push(count == 1 && frame.get(0) instanceof String key && memory.remember(key));
+            } catch (IOException failure) {
+                LoginSession.event("ALIFE_MEMORY_WRITE_FAILED", memory.id());
+                return frame.push(false);
+            }
+        });
         callbacks.rawset("start", (JavaFunction) (frame, count) -> frame.push(count == 4
                 && frame.get(0) instanceof Double x && frame.get(1) instanceof Double y
                 && frame.get(2) instanceof Double z && frame.get(3) instanceof String pace && start(x, y, z, pace, 2)));
@@ -178,8 +211,9 @@ final class ALifeBrain implements AutoCloseable {
         runtime = (KahluaTable) lua.call(lua.require("HeadlessNPC/DecisionRuntime"),
                 actor.getUsername(), (double) actor.getX(), (double) actor.getY(), (double) floor, callbacks,
                 GameTime.getInstance().getWorldAgeHours(), (double) GameTime.getInstance().getMonth(),
-                (double) GameTime.getInstance().getNightsSurvived(), (double) GameTime.getInstance().getTimeOfDay());
+                (double) GameTime.getInstance().getNightsSurvived(), (double) GameTime.getInstance().getTimeOfDay(), memory.id());
         LoginSession.event("ALIFE_READY", Short.toString(actor.getOnlineID()));
+        LoginSession.event("ALIFE_COMPANION_ID", Short.toString(actor.getOnlineID()), memory.id());
         LoginSession.event("ALIFE_DECISION_LOOP_READY");
         LoginSession.event("ENGINE_READY");
     }
@@ -191,6 +225,19 @@ final class ALifeBrain implements AutoCloseable {
     }
 
     boolean isSelf(String name) { return walking.actor().getUsername().equalsIgnoreCase(name); }
+
+    boolean startRoutine(String kind, ALifeControl.Anchor anchor) throws IOException {
+        var actor = walking.actor();
+        if (freshTeamMember() == null || anchor.z() != actor.getZi()) {
+            return false;
+        }
+        if ("fortify".equals(kind)) {
+            if (Math.hypot(anchor.x() + .5 - actor.getX(), anchor.y() + .5 - actor.getY()) > 18
+                    || actor.getCell().getGridSquare(anchor.x(), anchor.y(), anchor.z()) == null) return false;
+        } else if (!validAnchor(anchor, true)) return false;
+        return Boolean.TRUE.equals(lua.call(runtime.rawget("routine"), kind,
+                point(anchor.x() + 0.5, anchor.y() + 0.5, anchor.z())));
+    }
 
     void applyControl(String profile, ALifeControl.Kind order, ALifeControl.Anchor anchor, String leader) throws IOException {
         KahluaTable home = anchor == null ? null : point(anchor.x() + 0.5, anchor.y() + 0.5, anchor.z());
@@ -204,6 +251,60 @@ final class ALifeBrain implements AutoCloseable {
             throw new IOException("A-Life rejected the selected order");
         }
     }
+
+    boolean talk(String name) throws IOException {
+        if (dialogue != null || freshTeamMember() == null) return false;
+        Object result = lua.call(runtime.rawget("talk"), observation, name.toLowerCase(Locale.ROOT));
+        if (!(result instanceof KahluaTable reply)) return false;
+        var target = (String) reply.rawget("target");
+        var text = (String) reply.rawget("text");
+        if (text == null || target.length() + text.length() > ModWire.MAX_VALUE) {
+            lua.call(runtime.rawget("dialogueResult"), false);
+            return false;
+        }
+        dialogue = new ModWire.Command(walking.actor().getOnlineID(), "ALife", "dialogue", target + " " + text);
+        return true;
+    }
+
+    ModWire.Command pendingDialogue() { return dialogue; }
+
+    private String outdoor(String kind, double x, double y, double z, long operation) {
+        if (outdoorSequence != operation || !kind.equals(outdoorPhase)) {
+            outdoorSequence = operation;
+            outdoorPhase = kind;
+            outdoorResult = null;
+        }
+        if (outdoorResult != null) return outdoorResult;
+        if (outdoor == null && careMovementConfirmed && !walking.moving() && !routeActive
+                && !careActive && !firearmBusy() && !containerBusy()) {
+            String payload = operation + " " + (int) Math.floor(x) + " " + (int) Math.floor(y) + " " + (int) z;
+            outdoor = new ModWire.Command(walking.actor().getOnlineID(), "ALifeRoutine", kind, payload);
+        }
+        return "running";
+    }
+
+    ModWire.Command pendingOutdoor() { return outdoor; }
+
+    void confirmOutdoor(ModWire.Command command, ModWire.Result result) {
+        if (command != outdoor) return;
+        outdoor = null;
+        String outcome = result.accepted() ? result.payload() : "failed";
+        switch (outcome) {
+            case "running" -> { }
+            case "caught", "empty", "hit", "miss", "built", "failed" -> outdoorResult = outcome;
+            default -> outdoorResult = "survey".equals(command.command()) && outcome.matches("window [0-9]+ [0-9]+")
+                    ? outcome : "failed";
+        }
+        if (outdoorResult != null) LoginSession.event("ALIFE_OUTDOOR_RESULT", command.command(), outdoorResult);
+    }
+
+    void confirmDialogue(ModWire.Result result) throws IOException {
+        dialogue = null;
+        lua.call(runtime.rawget("dialogueResult"), result.accepted());
+        LoginSession.event("ALIFE_DIALOGUE_RESULT", result.accepted() ? "delivered" : "rejected");
+    }
+
+    String randomProfile() throws IOException { return (String) lua.call(runtime.rawget("randomProfile")); }
 
     KahluaTable controlStatus() throws IOException { return (KahluaTable) lua.call(runtime.rawget("status")); }
 
@@ -438,9 +539,18 @@ final class ALifeBrain implements AutoCloseable {
         if (queuedMelee != null || inFlightMelee != null || firearmBusy() || containerBusy()) return false;
         var gait = routeGait(pace);
         if (gait == null) return false;
-        if (!Double.isFinite(x) || !Double.isFinite(y) || z != floor || walking.moving()) return false;
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+                || z != Math.rint(z) || z < -32 || z > 31 || walking.moving()) return false;
         var actor = walking.actor();
         if (Math.hypot(x - actor.getX(), y - actor.getY()) > 24) return false;
+        if (z != floor) {
+            if (!walking.startAcrossFloors(x, y, (int)z, gait)) return false;
+            requestedGait = gait;
+            routeActive = true;
+            routeStatus = "running";
+            LoginSession.event("ALIFE_STAIR_ROUTE_STARTED", x + " " + y + " " + z);
+            return true;
+        }
         // Snap only to nearby walkable destinations. Java checks geometry and the server validates motion.
         var target = reachableTarget(x, y, snapRadius, ignored -> true);
         if (target == null) return false;
@@ -1073,9 +1183,45 @@ final class ALifeBrain implements AutoCloseable {
         return nearbySample.view();
     }
 
-    void tick(MovementTransport transport, MovementTransport stop, boolean awaitingStop, boolean movementConfirmed) throws IOException {
+    ObservationWire.Snapshot freshTeamMember() {
+        return hasObservationTimestamp && System.nanoTime() - observationSentAt < ObservationWire.MAX_AGE_MS * 1_000_000L
+                ? meleeSnapshot : null;
+    }
+
+    private KahluaTable teamView(int slot, int size, IntFunction<ObservationWire.Snapshot> members) {
+        if (size <= 1) return null;
+        var view = lua.table();
+        var roster = lua.table();
+        view.rawset("slot", (double) slot);
+        view.rawset("size", (double) size);
+        view.rawset("members", roster);
+        for (int index = 0; index < size; index++) {
+            if (index == slot) continue;
+            var snapshot = members.apply(index);
+            if (snapshot == null) continue;
+            var member = point(snapshot.x(), snapshot.y(), snapshot.z());
+            member.rawset("alive", snapshot.alive());
+            member.rawset("identity", "slot:" + index);
+            if (Float.isFinite(snapshot.direction())) member.rawset("direction", (double) snapshot.direction());
+            roster.rawset((double) (index + 1), member);
+        }
+        return view;
+    }
+
+    void tick(MovementTransport transport, MovementTransport stop, boolean awaitingStop, boolean movementConfirmed,
+              int slot, int teamSize, IntFunction<ObservationWire.Snapshot> members) throws IOException {
         careMovementConfirmed = movementConfirmed && !awaitingStop && !stopRequested;
         var actor = walking.actor();
+        if (walking.crossingStairs()) {
+            if (stopRequested) {
+                stopRequested = false;
+                walking.publishStationary(stop);
+            } else if (!awaitingStop) {
+                walking.tick(transport);
+            }
+            return;
+        }
+        if (actor.getCurrentSquare() != null && !actor.getCurrentSquare().HasStairs()) floor = actor.getZi();
         requestedFacing = null;
         if (actor.getZi() != floor || actor.getCurrentSquare() == null) {
             cancel();
@@ -1094,7 +1240,7 @@ final class ALifeBrain implements AutoCloseable {
             Object result = lua.call(runtime.rawget("tick"), (now - started) / 1_000_000.0, fresh,
                     fresh == null ? null : age, clock.getWorldAgeHours(), (double) clock.getMonth(),
                     (double) clock.getNightsSurvived(), (double) clock.getTimeOfDay(), freshNeeds,
-                    freshNearbyWorld(fresh, now));
+                    freshNearbyWorld(fresh, now), teamView(slot, teamSize, members));
             if (fresh != null) {
                 String vitals = fresh.rawget("health") + " " + fresh.rawget("woundedParts") + " " + fresh.rawget("bleedingParts");
                 if (!vitals.equals(lastVitals)) {
@@ -1111,7 +1257,7 @@ final class ALifeBrain implements AutoCloseable {
                 String decision = state.rawget("kind") + " " + state.rawget("intent");
                 if (!decision.equals(lastState)) {
                     lastState = decision;
-                    LoginSession.event("ALIFE_STATE", decision);
+                    LoginSession.event("ALIFE_STATE", decision, "actor=" + actor.getOnlineID());
                 }
             }
         }

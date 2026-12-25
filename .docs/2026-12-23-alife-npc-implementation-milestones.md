@@ -159,13 +159,49 @@ The headless bridge feeds sound into the original `ALifeInvestigation` policy wi
 
 ## 11. Group behavior, social actions and memory
 
+**Prerequisite.** Live multi-slot hosting is required for automatic formation acceptance. Start with two companions in one headless JVM on one companion connection. Each must have a distinct online actor and receive server-accepted movement on its own lease. Confirm that shared chunks remain available when the actors' streaming windows diverge, that disconnect releases every actor, and that four slots can be filled without changing the native player limit.
+
+**Multi-slot implementation.** Companion wire v24 reserves up to four slot generations per connection. `NPC_COMPANION_SLOTS=2` starts the two-actor A-Life configuration. The headless client uses one native cell and a chunk map per occupied slot. Each actor has independent observations, decisions, movement and action state. Fresh account-free actors in the roster draw names from A-Life's name pool and start with a supported A-Life behavior profile. The primary slot retains the existing persistent account behavior when configured. Zombie delegation and the local command console run through slot 0. A changed lease currently ends the host connection. The packaged two-actor scenario requires a matching server runtime.
+
+**Build verification.** The engine packaged with 105 tests passing. The server agent packaged with 75 focused companion tests passing, including four-slot routing and release on one connection and A-Life name draws using the original interpreter. `CompanionServerIT#bundledALifeMovesTwoPlayerSlotsOnOneConnection` covers distinct admissions and server-accepted movement from both actors. The scenario still needs a live run with matching Build 42.23.0 runtime resources and native libraries.
+
 **Scope.** Add multi-companion identity and observation, group membership, faction relations, leader policy and formation/regrouping. Persist semantic memory under the companion identity. Connect dialogue and trade through the appropriate server services with the same lease and validation rules.
 
-**Done when.** Two leased companions follow a leader and regroup after separation while retaining independent action ownership. Reconnect restores semantic memory without replaying actions. Dialogue and trade each pass a live scenario, including atomic exchange for trade.
+**Done when.** An NPC leader and follower hosted on the same connection regroup after separation using server-owned membership and automatic formation. Each retains independent action ownership. Reconnect restores semantic memory without replaying actions. Dialogue and trade each pass a live scenario, including atomic exchange for trade.
+
+**Formation implementation.** The team consists of the admitted IsoPlayer companion leases on one headless connection. Slot 0 leads and the remaining slots determine formation positions. The host passes fresh server body snapshots from that roster to the A-Life leader policy, so ordinary players and other companion connections cannot join. The leader waits when a follower falls behind and resumes once the team is back in range. Followers can regroup around obstacles while the leader's snapshot remains fresh and hold when it expires. Each companion executes its own orders through its existing action ledger. Saved manual formation orders revert to automatic behavior on startup.
+
+**Live formation test.** `CompanionServerIT#bundledALifeMovesTwoPlayerSlotsOnOneConnection` starts one headless JVM with two slots. After both actors move, the fixture makes the native server reject locomotion only for the follower. It requires a gap greater than nine tiles and an automatic hold from slot 0. After removing the block, it requires accepted follower movement within six tiles of the waiting leader, followed by accepted leader movement. It also checks that the same connection retained both online IDs and that disconnect released both leases.
+
+Run from the engine workspace with the matching Build 42.23.0 runtime and a packaged v24 server agent. Replace the example paths with those from the test machine.
+
+```powershell
+mvn -Pserver-bridge-integration "-Dit.test=CompanionServerIT#bundledALifeMovesTwoPlayerSlotsOnOneConnection" "-Dpz.it.home=/opt/pzserver" "-Dpz.game.jar=/opt/pzserver/java/projectzomboid.jar" "-Dpz.it.agent.jar=/path/to/apocbr-agent.jar" verify
+```
+
+The fixture logs are under `target/server-bridge-integration` and Failsafe results are under `target/failsafe-bridge-non-steam`.
+
+**Identity and social Lua.** A companion's durable ID is derived from the configured endpoint, admitted key ID and slot. The Lua record keeps it alongside the transient actor key. Introductions are stored in the host cache under that ID and restored on reconnect, with no action or dialogue replay. A-Life's faction and reputation policy determines the recipient stance. Headless companions start in the neutral `companions` faction. A-Life's dialogue policy selects and renders text. The bundled index can use greeting shards when present and falls back to short greetings when the corpus is absent.
+
+With `NPC_ALIFE_CONSOLE=true`, use `talk PlayerName` from slot 0. The server validates the current lease and recipient instance, same floor, six-tile range and line of sight before delivering native chat. The Lua introduction is remembered only after delivery succeeds.
+
+**Remaining acceptance.** Live formation, native dialogue delivery and reconnect memory still need a run with matching runtime resources and native libraries. Atomic trade is deferred.
 
 ## 12. Activities, construction and vehicles
 
 **Scope.** Add supported routine activities and fortification, followed by vehicle entry, exit and driving. Use native validated actions with the applicable material, recipe, world-object revision and vehicle-state checks.
+
+**Haven routines.** The headless IsoPlayer decision loop now feeds `return_base` and `haven_idle` through A-Life's existing activity module. The console supplies a same-floor anchor and the usual movement ledger owns the route. Returning completes inside the upstream arrival radius. Haven idle stays assigned until an operator order clears it. Missing or incomplete observations and nearby threats interrupt the routine route. The assignment can resume when the observation and threat gates allow it. Haven anchors are session-scoped. Inventory deposits, camp rendering, construction and vehicles require further native integration.
+
+**Fishing and hunting.** The same module accepts `routine fish X,Y,Z` and `routine hunt X,Y,Z`. Lua routes the actor to the selected post and polls one lease-scoped attempt. The server rechecks actor state and the post at commit. Spear fishing checks equipped inventory and cardinal water adjacency, then rolls one modeled catch using A-Life's species table and publishes a native item on the shore. Hunting selects nearby adult wild prey, rejects obstructed shots or prey near ordinary players, revalidates the same animal instance, and uses the equipped firearm's ammunition, hit chance and native animal damage. Movement, combat, self-care and observation interruption can end an attempt. The first slice covers a single spear catch attempt or a single shot from the selected post. Rod tackle, prey stalking, reload orchestration and activity animations remain open.
+
+**Outdoor acceptance.** Unit coverage exercises Lua scheduling and cancellation, server replay and the bundled species table. A full runtime is still required to verify native catches, animal damage and observer presentation using equipped companions at a real shore and hunting post.
+
+**Window fortification.** `routine fortify X,Y,Z` uses A-Life's fortification policy with a server-surveyed exterior window and an interior work tile. The server binds the operation to the surveyed window instance, object index, sprite and health. It rechecks the opening, streamed squares, safehouse protection, actor position and root inventory before mounting one native barricade plank. A successful build consumes one plank and two loose nails. The hammer stays in inventory. Doors, already barricaded windows and A-Life-marked access points are excluded. Movement or a conflicting action interrupts the timed work, and replay returns the original result.
+
+**Fortification acceptance.** `CompanionServerIT#bundledALifeBoardsOneWindowWithOwnedMaterials` checks that a missing nail leaves the window and inventory intact, then verifies the resulting plank and exact material use after stocking the second nail. Run with the `server-bridge-integration` profile and the same runtime and agent properties as Milestone 11. Native execution and presentation remain pending.
+
+**Verification.** The Lua regression covers route start, interruption on incomplete observation, recovery, arrival and replacement with a direct order. `CompanionServerIT#bundledALifeRunsHavenRoutinesOnIsoPlayer` checks server-accepted approach, arrival within the haven radius and cancellation of haven idle. Run it with the `server-bridge-integration` profile and the same runtime and agent properties as Milestone 11. Live execution remains pending.
 
 **Done when.** Each enabled activity has a dedicated live scenario that demonstrates its server-side effect, observer presentation and interruption behavior. Construction verifies material use and world state. Vehicle scenarios verify occupancy and movement authority.
 

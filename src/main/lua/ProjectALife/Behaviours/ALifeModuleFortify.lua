@@ -20,6 +20,7 @@ local Fortify = {
     metrics = { offers = 0, boarded = 0, refused = 0, sheets = 0 },
 
     boarded = {},
+    detachedPlans = setmetatable({}, {__mode="k"}),
 }
 ProjectALife.ModuleFortify = Fortify
 
@@ -160,7 +161,45 @@ end
 
 function Fortify.reset()
     Fortify.boarded = {}
+    Fortify.detachedPlans = setmetatable({}, {__mode="k"})
     Fortify.metrics = { offers = 0, boarded = 0, refused = 0, sheets = 0 }
+end
+
+-- The host supplies a surveyed opening, then commits one plank at the validated post.
+function Fortify.detached(actor, shell, context)
+    local anchor = context.activityHaven(actor).depot
+    local seq = actor.memory.activitySeq
+    local plan = Fortify.detachedPlans[shell]
+    if plan == nil or plan.seq ~= seq then
+        plan = {seq=seq}
+        Fortify.detachedPlans[shell] = plan
+    end
+    if plan.post == nil then
+        local result = context.activityOutdoor("survey", anchor.x, anchor.y, anchor.z, seq)
+        if result == "running" then
+            return {kind="idle", intent="fortify_survey", cooldownUntilMs=context.now + 250}
+        end
+        local x, y = string.match(result or "", "^window (%d+) (%d+)$")
+        local opening = x ~= nil and Fortify.pick({{kind="window", x=anchor.x, y=anchor.y, z=anchor.z}},
+            nil, Fortify.settings.entranceClearance, {x=shell:getX(), y=shell:getY()}) or nil
+        if opening == nil then
+            ProjectALife.ModuleActivity.report(actor, context, "failed")
+            return {kind="idle", intent="fortify_unavailable", cooldownUntilMs=context.now + 250}
+        end
+        plan.post = {x=tonumber(x)+0.5,y=tonumber(y)+0.5,z=opening.z}
+    end
+    local post = plan.post
+    local x, y = shell:getX(), shell:getY()
+    if (x-post.x)^2 + (y-post.y)^2 > 0.64
+        or math.floor(x) ~= math.floor(post.x) or math.floor(y) ~= math.floor(post.y) then
+        return context.startMovement(actor, shell, post, "fortify", {
+            exact=true, pace="walk", timeoutMs=12000, doorsOnly=true, tolerance=0.55,
+        })
+    end
+    local result = context.activityOutdoor("fortify", anchor.x, anchor.y, anchor.z, seq)
+    if result ~= nil and result ~= "running" then ProjectALife.ModuleActivity.report(actor, context, result) end
+    context.setActivity(actor, "working", "fortify_opening")
+    return {kind="idle", intent="fortify_opening", cooldownUntilMs=context.now + 250}
 end
 
 function Fortify.coreOn(name)

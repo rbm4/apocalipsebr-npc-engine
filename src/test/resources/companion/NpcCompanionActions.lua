@@ -373,6 +373,53 @@ elseif action == "inspect-firearm" then
         .. " " .. tostring(weapon:isRoundChambered()) .. " " .. tostring(inventory:getItemWithID(magazine:getID()) ~= nil)
         .. " " .. tostring(fixture.actor:isAiming())
         .. " " .. (fixture.zombie and fixture.zombie:getHealth() or -1))
+elseif action == "fortify-setup" then
+    local actor, best, bestDistance = assert(fixture.actor), nil, math.huge
+    for dy = -12, 12 do
+        for dx = -12, 12 do
+            local square = getCell():getGridSquare(actor:getXi() + dx, actor:getYi() + dy, actor:getZi())
+            if square ~= nil then
+                local objects = square:getObjects()
+                for i = 0, objects:size() - 1 do
+                    local window = objects:get(i)
+                    if instanceof(window, "IsoWindow") and not window:IsOpen()
+                        and not window:isBarricaded() and not window:isSmashed() and not window:isInvincible()
+                        and (not window:hasModData() or window:getModData().ProjectALifeOwnWay ~= true) then
+                        local other = window:getOppositeSquare()
+                        local interior
+                        if other ~= nil then
+                            if square:getRoom() ~= nil and other:getRoom() == nil then interior = square end
+                            if other:getRoom() ~= nil and square:getRoom() == nil then interior = other end
+                        end
+                        if interior ~= nil and (interior == actor:getCurrentSquare() or interior:isFree(true)) then
+                            local distance = (interior:getX() - actor:getX())^2 + (interior:getY() - actor:getY())^2
+                            if distance < bestDistance then best, bestDistance = window, distance end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    fixture.fortifyWindow = assert(best, "No exterior fixture window")
+    local inventory = actor:getInventory()
+    fixture.fortifyPlank = assert(inventory:AddItem("Base.Plank"))
+    fixture.fortifyNail = assert(inventory:AddItem("Base.Nails"))
+    fixture.fortifyHammer = assert(inventory:AddItem("Base.Hammer"))
+    local square = best:getSquare()
+    print("NPC_FIXTURE_FORTIFY_READY " .. square:getX() .. "," .. square:getY() .. "," .. square:getZ())
+elseif action == "fortify-stock" then
+    fixture.fortifySecondNail = assert(fixture.actor:getInventory():AddItem("Base.Nails"))
+    print("NPC_FIXTURE_FORTIFY_STOCKED ok")
+elseif action == "fortify-state" then
+    local actor = assert(fixture.actor)
+    local window = assert(fixture.fortifyWindow)
+    local barricade = window:getBarricadeOnSameSquare() or window:getBarricadeOnOppositeSquare()
+    local function owned(item)
+        return item ~= nil and actor:getInventory():getItemWithID(item:getID()) ~= nil
+    end
+    print("NPC_FIXTURE_FORTIFY_STATE " .. (barricade and barricade:getNumPlanks() or 0)
+        .. " " .. tostring(owned(fixture.fortifyPlank)) .. " " .. tostring(owned(fixture.fortifyNail))
+        .. " " .. tostring(owned(fixture.fortifySecondNail)) .. " " .. tostring(owned(fixture.fortifyHammer)))
 else
     error("Unknown A-Life fixture command")
 end

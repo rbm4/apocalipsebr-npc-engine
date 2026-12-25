@@ -39,7 +39,7 @@ public record ConnectionConfig(String host, int port, int localPort, String user
 
     public record Companion(String host, int port, ApiKey apiKey, Duration timeout, Duration hold, Path cache,
                             Duration contentTimeout, Duration worldTimeout, CompanionBehavior behavior,
-                            String alifeProfile, boolean alifeConsole) {
+                            String alifeProfile, boolean alifeConsole, int actorSlots) {
         public static Companion fromEnvironment(Map<String, String> env) {
             return new Companion(required(env, "NPC_HOST"), number(env, "NPC_PORT", 16271, 1, 65535),
                     ApiKey.parse(required(env, "NPC_COMPANION_API_KEY")),
@@ -50,7 +50,8 @@ public record ConnectionConfig(String host, int port, int localPort, String user
                     Duration.ofSeconds(number(env, "NPC_CONTENT_TIMEOUT_SECONDS", 3600, 30, 86400)),
                     Duration.ofSeconds(number(env, "NPC_WORLD_TIMEOUT_SECONDS", 180, 30, 600)),
                     CompanionBehavior.fromEnvironment(env), env.get("NPC_ALIFE_PROFILE"),
-                    Boolean.parseBoolean(env.getOrDefault("NPC_ALIFE_CONSOLE", "false")));
+                    Boolean.parseBoolean(env.getOrDefault("NPC_ALIFE_CONSOLE", "false")),
+                    number(env, "NPC_COMPANION_SLOTS", 1, 1, cloud.apocalipse.pz.companion.Wire.ACTOR_SLOTS));
         }
     }
 

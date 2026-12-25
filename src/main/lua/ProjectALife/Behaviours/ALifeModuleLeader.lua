@@ -9,6 +9,7 @@ local Leader = {
         beatMs = 1500,
 
         stationRange = 9,
+        regroupRange = 6,
 
         deploySpread = 3.5,
         deployAdvance = 1.0,
@@ -25,6 +26,41 @@ local Leader = {
     metrics = { beats = 0, deployments = 0, rallies = 0, scatters = 0 },
 }
 ProjectALife.ModuleLeader = Leader
+
+-- Formation slots use an observed heading and need no live group shell or cell.
+function Leader.formationPoint(spot, slot)
+    if slot == nil or spot.direction == nil then return spot end
+    local forwardX, forwardY = math.cos(spot.direction), math.sin(spot.direction)
+    local rank = math.ceil(slot / 2)
+    local lateral = slot % 2 == 0 and 1.5 or -1.5
+    return {
+        x = spot.x - forwardX * rank * 2.5 - forwardY * lateral,
+        y = spot.y - forwardY * rank * 2.5 + forwardX * lateral,
+        z = spot.z,
+    }
+end
+
+-- The host supplies only the admitted slots of this connection. Positions come
+-- from the server's own observations of each body, even when LOS is blocked.
+function Leader.connectionOrder(shell, team, waiting)
+    if team.slot > 0 then
+        local leader = team.members[1]
+        if leader ~= nil and leader.alive and leader.direction ~= nil then
+            return "follow", leader
+        end
+        return "hold"
+    end
+    local range = waiting and Leader.settings.regroupRange or Leader.settings.stationRange
+    local x, y, z = shell:getX(), shell:getY(), shell:getZ()
+    for index = 2, team.size do
+        local member = team.members[index]
+        if member == nil or (member.alive and
+                (member.z ~= z or (member.x - x)^2 + (member.y - y)^2 > range * range)) then
+            return "hold"
+        end
+    end
+    return nil
+end
 
 local function nowMsFallback()
     if type(getTimestampMs) == "function" then return getTimestampMs() end

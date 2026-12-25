@@ -270,8 +270,12 @@ function Fish.randomUnit()
 end
 
 function Fish.speciesFor(roll)
-    local remaining = math.max(0, math.min(0.999999, tonumber(roll) or 0)) * 100
-    for _, row in ipairs(Fish.species) do
+    local value = tonumber(roll) or 0
+    if value < 0 then value = 0 end
+    if value > 0.999999 then value = 0.999999 end
+    local remaining = value * 100
+    for index = 1, #Fish.species do
+        local row = Fish.species[index]
         if remaining < row[2] then return row[1] end
         remaining = remaining - row[2]
     end

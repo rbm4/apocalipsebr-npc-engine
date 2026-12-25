@@ -39,6 +39,9 @@ public final class CompanionWorldSession implements AutoCloseable {
     private final CharacterAdmission.Spawn spawn;
     private final CharacterAdmission.Profile profile;
     private final WorldStream world;
+    private final int slot;
+    private final List<CompanionWorldSession> localViews;
+    private int teamSize = 1;
     private final List<Chunk> chunks = new ArrayList<>();
     private Wire.ChunkPosition center;
     private WalkingSession localActor;
@@ -62,7 +65,10 @@ public final class CompanionWorldSession implements AutoCloseable {
     private boolean waiting;
     private long sweepStarted = System.nanoTime();
 
-    public CompanionWorldSession(Wire.ActorBaseline actor, long generation, DataInputStream baseline) throws IOException {
+    public CompanionWorldSession(Wire.ActorBaseline actor, long generation, DataInputStream baseline, int slot,
+                                 CompanionWorldSession primary) throws IOException {
+        this.slot = slot;
+        localViews = primary == null ? new ArrayList<>() : primary.localViews;
         this.actor = actor;
         this.generation = generation;
         if (baseline.readShort() != actor.onlineId()) throw new IOException("World baseline belongs to another actor");
@@ -76,12 +82,13 @@ public final class CompanionWorldSession implements AutoCloseable {
                 || zombie.iso.IsoChunkMap.chunkGridWidth != 2 * Wire.WORLD_RADIUS + 1) {
             throw new IOException("Incompatible companion world or actor baseline");
         }
-        WorldBootstrap.readServerWorld(map, new ByteBufferReader(ByteBuffer.wrap(nativeWorld)));
+        if (primary == null) WorldBootstrap.readServerWorld(map, new ByteBufferReader(ByteBuffer.wrap(nativeWorld)));
         spawn = new CharacterAdmission.Spawn(actor.x(), actor.y(), actor.z(), actor.onlineId(), bareHands);
         profile = new CharacterAdmission.Profile(version, ByteBuffer.wrap(nativeProfile));
         int tileX = (int) Math.floor(actor.x());
         int tileY = (int) Math.floor(actor.y());
-        world = new WorldStream(tileX, tileY, true);
+        world = new WorldStream(tileX, tileY, true, slot, primary == null ? null : primary.world);
+        localViews.add(this);
         center = Wire.ChunkPosition.at(actor.x(), actor.y());
         int cx = center.x();
         int cy = center.y();
@@ -102,21 +109,27 @@ public final class CompanionWorldSession implements AutoCloseable {
     public boolean ready() { return localActor != null; }
     public long sweepStarted() { return sweepStarted; }
 
-    public void startCycles(boolean gameplayEnabled, Companion config) throws IOException {
+    public void startCycles(boolean gameplayEnabled, Companion config, boolean roster) throws IOException {
         var behavior = config.behavior();
+        if (roster) teamSize = config.actorSlots();
         if (gameplayEnabled) {
             localActor.enableCompanionLocomotion(behavior == CompanionBehavior.ALIFE);
             if (behavior == CompanionBehavior.DOOR_PROBE) {
                 gameplay = new GameplaySession(world, localActor, request -> pendingDoor = request);
             } else if (behavior == CompanionBehavior.ALIFE) {
                 localActor.enableRouteDoors(world::hasObjectBaseline);
-                alifeBrain = new ALifeBrain(localActor);
-                alifeControl = new ALifeControl(alifeBrain, config, generation);
+                alifeBrain = new ALifeBrain(localActor, new ALifeMemory(config, slot));
+                alifeControl = new ALifeControl(alifeBrain, config, generation, slot, roster);
             } else {
                 brain = new CompanionBrain(localActor);
             }
-            coexistence = CoexistenceSession.companion(world, localActor);
+            if (slot == 0) {
+                coexistence = CoexistenceSession.companion(world, localActor);
+            } else {
+                zombie.network.GameClient.connection.setPlayerAt(slot, localActor.actor());
+            }
         }
+        if (slot != 0) return;
         var env = zombie.Lua.LuaManager.env;
         previousModSender = env.rawget("ApocBRCompanionSendCommand");
         modSender = (frame, count) -> {
@@ -134,6 +147,16 @@ public final class CompanionWorldSession implements AutoCloseable {
     }
 
     public void tickCycles() throws IOException {
+        var previous = zombie.characters.IsoPlayer.getInstance();
+        zombie.characters.IsoPlayer.setInstance(localActor.actor());
+        try {
+            tickActor();
+        } finally {
+            zombie.characters.IsoPlayer.setInstance(previous);
+        }
+    }
+
+    private void tickActor() throws IOException {
         if (coexistence != null) coexistence.tickCompanion();
         var player = localActor.actor();
         float x = player.getX(), y = player.getY();
@@ -146,7 +169,7 @@ public final class CompanionWorldSession implements AutoCloseable {
                     // settle before publishing any samples from its replacement.
                     alifeStop = movementSample(update);
                     queueMovement(alifeStop);
-                }, alifeStop != null, pendingMovement == null);
+                }, alifeStop != null, pendingMovement == null, slot, teamSize, this::teamMember);
             } else if (pendingMovement == null) {
                 if (gameplay != null) gameplay.tick(movement);
                 if (brain != null) brain.tick(movement);
@@ -158,13 +181,24 @@ public final class CompanionWorldSession implements AutoCloseable {
         }
         if (player.getX() != x || player.getY() != y) LuaEventManager.triggerEvent("OnPlayerMove", player);
         LuaEventManager.triggerEvent("OnPlayerUpdate", player);
-        LuaEventManager.triggerEvent("OnTick", (double) ++ticks);
+        if (slot == 0) LuaEventManager.triggerEvent("OnTick", (double) ++ticks);
     }
 
-    public ZombieWire.Request zombieReport() { return coexistence.companionReport(); }
+    private ObservationWire.Snapshot teamMember(int memberSlot) {
+        // localViews is shared only by the server-admitted worlds on this socket.
+        for (var member : localViews) {
+            if (member.slot == memberSlot && member.alifeBrain != null) return member.alifeBrain.freshTeamMember();
+        }
+        return null;
+    }
+
+    public ZombieWire.Request zombieReport() {
+        return coexistence == null ? new ZombieWire.Request(actor.onlineId(), List.of()) : coexistence.companionReport();
+    }
 
     public void applyZombies(ZombieWire.Result result, long sentAt) throws IOException {
-        coexistence.applyCompanionGrants(result, sentAt);
+        if (coexistence != null) coexistence.applyCompanionGrants(result, sentAt);
+        else if (!result.grants().isEmpty()) throw new IOException("Unexpected secondary slot zombie grant");
     }
 
     public void applyObservation(ObservationWire.Exchange result, long observedGeneration, long sentAt) throws IOException {
@@ -188,9 +222,22 @@ public final class CompanionWorldSession implements AutoCloseable {
         else deferredMovement = sample;
     }
 
-    public ModWire.Command pendingMod() { return pendingMod; }
+    public ModWire.Command pendingMod() {
+        var speech = alifeBrain == null ? null : alifeBrain.pendingDialogue();
+        if (speech != null) return speech;
+        var outdoor = alifeBrain == null ? null : alifeBrain.pendingOutdoor();
+        return outdoor == null ? pendingMod : outdoor;
+    }
 
     public void confirmMod(ModWire.Command command, ModWire.Result result) throws IOException {
+        if (alifeBrain != null && "ALifeRoutine".equals(command.module())) {
+            alifeBrain.confirmOutdoor(command, result);
+            return;
+        }
+        if (alifeBrain != null && command == alifeBrain.pendingDialogue()) {
+            alifeBrain.confirmDialogue(result);
+            return;
+        }
         if (command != pendingMod) throw new IOException("Unexpected companion mod reply");
         pendingMod = null;
         var args = zombie.Lua.LuaManager.platform.newTable();
@@ -353,17 +400,26 @@ public final class CompanionWorldSession implements AutoCloseable {
                 String digest = response.readUTF();
                 byte[] bytes = Wire.readBytes(response, Wire.MAX_CHUNK_BYTES + 64 * 1024);
                 byte[] objects = Wire.readBytes(response, Wire.MAX_OBJECT_BYTES);
-                if (coexistence != null) coexistence.dropChunk(chunk.x, chunk.y);
-                if (localActor != null) localActor.detachForWorldRefresh();
+                var attached = new ArrayList<WalkingSession>();
+                for (var view : localViews) {
+                    if (view.coexistence != null) view.coexistence.dropChunk(chunk.x, chunk.y);
+                    if (view.localActor != null) {
+                        var body = view.localActor.actor();
+                        if (Wire.ChunkPosition.at(body.getX(), body.getY()).equals(new Wire.ChunkPosition(chunk.x, chunk.y))) {
+                            attached.add(view.localActor);
+                        }
+                    }
+                }
+                attached.forEach(WalkingSession::detachForWorldRefresh);
                 world.applyCompanionSnapshot(chunk.x, chunk.y, digest, bytes, objects);
-                if (localActor != null) localActor.reattachAfterWorldRefresh();
+                for (var walking : attached) walking.reattachAfterWorldRefresh();
                 chunk.digest = digest;
                 changed++;
             }
         }
         Wire.requireEnd(response);
         if (world.ready() && localActor == null) {
-            localActor = new WalkingSession(world.cell(), actor.name(), spawn, profile, null);
+            localActor = new WalkingSession(world.cell(), actor.name(), spawn, profile, null, slot);
             LoginSession.event("LOCAL_ACTOR_READY", Short.toString(actor.onlineId()));
         }
         if (++cursor == chunks.size()) {
@@ -402,10 +458,16 @@ public final class CompanionWorldSession implements AutoCloseable {
                 try {
                     if (coexistence != null) coexistence.close();
                 } finally {
-                    if (localActor != null) localActor.close();
+                    if (localActor != null) {
+                        if (slot != 0 && zombie.network.GameClient.connection != null) {
+                            zombie.network.GameClient.connection.setPlayerAt(slot, null);
+                        }
+                        localActor.close();
+                    }
                 }
             }
         } finally {
+            localViews.remove(this);
             world.close();
             LoginSession.event("WORLD_RELEASED");
         }

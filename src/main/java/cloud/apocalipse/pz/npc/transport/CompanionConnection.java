@@ -46,8 +46,7 @@ public final class CompanionConnection {
     private volatile boolean authorized;
     private long nextRequest = 2;
     private CompanionContent sessionContent;
-    private CompanionWorldSession world;
-    private ScheduledFuture<?> cycleTick;
+    private final java.util.List<ActorSlot> slots = new java.util.ArrayList<>();
     private final ScheduledExecutorService nativeOwner = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().daemon().name("npc-native-owner").factory());
 
@@ -90,10 +89,11 @@ public final class CompanionConnection {
             }
         } finally {
             try {
-                if (cycleTick != null) cycleTick.cancel(false);
-                if (world != null) {
+                for (var slot : slots.reversed()) {
+                    if (slot.cycle != null) slot.cycle.cancel(false);
+                    if (slot.world == null) continue;
                     try {
-                        nativeOwner.submit(world::close).get(10, TimeUnit.SECONDS);
+                        nativeOwner.submit(slot.world::close).get(10, TimeUnit.SECONDS);
                     } catch (ExecutionException | TimeoutException failure) {
                         System.err.println("Companion native world cleanup failed: " + failure.getMessage());
                     }
@@ -282,48 +282,34 @@ public final class CompanionConnection {
         return result;
     }
 
+    private static final class ActorSlot {
+        final int index;
+        final long generation;
+        long nextPoll;
+        long nextZombieExchange;
+        boolean chunkDue;
+        Wire.ActorState actor;
+        CompanionWorldSession world;
+        ScheduledFuture<?> cycle;
+
+        ActorSlot(int index, long hostGeneration) {
+            this.index = index;
+            generation = hostGeneration + index;
+        }
+    }
+
     private void maintain(DataInputStream input, DataOutputStream output, long generation, boolean persistent, boolean gameplay, boolean indefinite)
             throws IOException, InterruptedException {
-        var actorControl = gameplay && config.behavior() == CompanionBehavior.ALIFE
-                ? Wire.ActorControl.ALIFE : Wire.ActorControl.DEFAULT;
-        long nextZombieExchange = System.nanoTime();
-        boolean chunkDue = false;
+        boolean alife = gameplay && config.behavior() == CompanionBehavior.ALIFE;
+        int count = alife ? config.actorSlots() : 1;
+        var actorControl = !alife ? Wire.ActorControl.DEFAULT
+                : count == 1 ? Wire.ActorControl.ALIFE : Wire.ActorControl.ALIFE_ROSTER;
+        for (int index = 0; index < count; index++) slots.add(new ActorSlot(index, generation));
         long finish = persistent ? Long.MAX_VALUE : System.nanoTime() + config.hold().toNanos();
         long worldDeadline = System.nanoTime() + config.worldTimeout().toNanos();
-        boolean worldReady = false;
         long heartbeat = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Wire.HEARTBEAT_MS);
-        long nextActorPoll = System.nanoTime();
-        Wire.ActorState actor = null;
+        boolean allReady = false;
         while (!stopping.get() && (indefinite || System.nanoTime() - finish < 0)) {
-            checkCycleTick();
-            if (persistent && System.nanoTime() - nextActorPoll >= 0) {
-                arm(Wire.HEARTBEAT_MS);
-                var state = acquire(input, output, generation, nextRequest++, actorControl);
-                arm(Wire.IDLE_MS);
-                if (state.status() == Wire.ActorStatus.UNAVAILABLE) {
-                    throw new IOException("The dedicated server could not admit the companion actor");
-                }
-                if (state.baseline() != null && !config.apiKey().id().equals(state.baseline().keyId())) {
-                    throw new IOException("The companion actor does not belong to the configured API key");
-                }
-                if (!state.equals(actor)) {
-                    if (world != null) throw new IOException("Companion actor lease changed during world streaming");
-                    if (state.baseline() == null) {
-                        LoginSession.event("COMPANION_ACTOR_WAITING");
-                    } else {
-                        var body = state.baseline();
-                        LoginSession.event("COMPANION_ACTOR_ADMITTED", Short.toString(body.onlineId()), body.name(),
-                                Float.toString(body.x()), Float.toString(body.y()), Float.toString(body.z()));
-                        var bytes = new ByteArrayOutputStream();
-                        new DataOutputStream(bytes).writeShort(body.onlineId());
-                        var baseline = contentExchange(input, output, generation, WORLD_BOOTSTRAP, WORLD_BASELINE, bytes.toByteArray());
-                        world = awaitContent(() -> new CompanionWorldSession(body, generation, baseline), input, output, generation, worldDeadline);
-                    }
-                    actor = state;
-                }
-                long delay = state.baseline() == null ? 1_000 : Wire.HEARTBEAT_MS;
-                nextActorPoll = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay);
-            }
             if (System.nanoTime() - heartbeat >= 0) {
                 arm(Wire.HEARTBEAT_MS);
                 exchange(input, output, generation, nextRequest++, PING, PONG);
@@ -331,164 +317,224 @@ public final class CompanionConnection {
                 heartbeat = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Wire.HEARTBEAT_MS);
                 LoginSession.event("COMPANION_HEARTBEAT");
             }
-            if (world != null) {
-                var bytes = new ByteArrayOutputStream();
-                var movement = world.pendingMovement();
-                if (movement != null) {
-                    movement.write(new DataOutputStream(bytes));
-                    var result = Wire.MovementResult.read(contentExchange(input, output, generation, ACTOR_MOVEMENT,
-                            ACTOR_MOVEMENT_RESULT, bytes.toByteArray()));
-                    awaitContent(() -> { world.confirmMovement(result); return null; }, input, output, generation,
-                            world.sweepStarted() + config.worldTimeout().toNanos());
-                    bytes.reset();
+            boolean working = false;
+            for (var slot : slots) {
+                checkCycleTick(slot);
+                var primary = slots.getFirst();
+                if (persistent && System.nanoTime() - slot.nextPoll >= 0
+                        && (slot.index == 0 || primary.world != null)) {
+                    pollActor(slot, input, output, actorControl, worldDeadline);
                 }
-                var door = world.pendingDoor();
-                if (door != null) {
-                    door.write(new DataOutputStream(bytes));
-                    var result = contentExchange(input, output, generation, ACTOR_DOOR, ACTOR_DOOR_RESULT, bytes.toByteArray());
-                    byte[] state = result.readNBytes(Wire.DOOR_STATE_BYTES + 1);
-                    awaitContent(() -> { world.confirmDoor(state); return null; }, input, output, generation,
-                            world.sweepStarted() + config.worldTimeout().toNanos());
-                    bytes.reset();
+                if (slot.world == null) continue;
+                working = true;
+                pumpActor(slot, input, output, gameplay);
+                if (slot.world.ready() && slot.cycle == null && (slot.index == 0 || primary.cycle != null)) {
+                    startCycles(slot, input, output, gameplay, count > 1);
                 }
-                if (world.hasQueuedAction()) {
-                    long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
-                    var action = awaitContent(world::dispatchAction, input, output, generation, ownerDeadline);
-                    if (action != null) {
-                        action.write(new DataOutputStream(bytes));
-                        var result = ActionWire.Result.read(contentExchange(input, output, generation,
-                                ACTOR_ACTION, ACTOR_ACTION_RESULT, bytes.toByteArray()));
-                        awaitContent(() -> { world.confirmAction(action, result); return null; }, input, output, generation, ownerDeadline);
-                        bytes.reset();
-                    }
+                if (System.nanoTime() - slot.world.sweepStarted() > config.worldTimeout().toNanos()) {
+                    throw new IOException("Companion world synchronization deadline exceeded for slot " + slot.index);
                 }
-                if (world.hasQueuedSelfCare()) {
-                    long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
-                    SelfCareWire.Request care = awaitContent(world::dispatchSelfCare, input, output, generation,
-                            ownerDeadline);
-                    if (care != null) {
-                        SelfCareWire.Result result = exchangeSelfCare(input, output, generation, care);
-                        awaitContent(() -> { world.confirmSelfCare(care, result); return null; }, input, output,
-                                generation, ownerDeadline);
-                        bytes.reset();
-                    }
-                }
-                if (world.hasQueuedContainer()) {
-                    long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
-                    var container = awaitContent(world::dispatchContainer, input, output, generation, ownerDeadline);
-                    if (container != null) {
-                        container.write(new DataOutputStream(bytes));
-                        var result = ContainerActionWire.Result.read(contentExchange(input, output, generation,
-                                ACTOR_CONTAINER, ACTOR_CONTAINER_RESULT, bytes.toByteArray()));
-                        awaitContent(() -> { world.confirmContainer(container, result); return null; },
-                                input, output, generation, ownerDeadline);
-                        bytes.reset();
-                    }
-                }
-                if (world.hasQueuedFirearm()) {
-                    long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
-                    FirearmWire.Request firearm = awaitContent(world::dispatchFirearm, input, output, generation,
-                            ownerDeadline);
-                    if (firearm != null) {
-                        firearm.write(new DataOutputStream(bytes));
-                        var result = FirearmWire.Result.read(contentExchange(input, output, generation,
-                                ACTOR_FIREARM, ACTOR_FIREARM_RESULT, bytes.toByteArray()));
-                        awaitContent(() -> { world.confirmFirearm(firearm, result); return null; },
-                                input, output, generation, ownerDeadline);
-                        bytes.reset();
-                    }
-                }
-                if (world.hasQueuedMelee()) {
-                    long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
-                    var melee = awaitContent(world::dispatchMelee, input, output, generation, ownerDeadline);
-                    if (melee != null) {
-                        melee.write(new DataOutputStream(bytes));
-                        var reply = contentExchange(input, output, generation, ACTOR_MELEE,
-                                ACTOR_MELEE_RESULT, bytes.toByteArray());
-                        int accepted = reply.readUnsignedByte();
-                        Wire.requireEnd(reply);
-                        if (accepted > 1) throw new IOException("Invalid companion melee result");
-                        awaitContent(() -> { world.confirmMelee(melee, accepted == 1); return null; },
-                                input, output, generation, ownerDeadline);
-                        bytes.reset();
-                    }
-                }
-                var mod = world.pendingMod();
-                if (mod != null) {
-                    mod.write(new DataOutputStream(bytes));
-                    var result = ModWire.Result.read(contentExchange(input, output, generation, MOD_COMMAND, MOD_RESULT, bytes.toByteArray()));
-                    awaitContent(() -> { world.confirmMod(mod, result); return null; }, input, output, generation,
-                            world.sweepStarted() + config.worldTimeout().toNanos());
-                    bytes.reset();
-                }
-                // At most one background exchange between movement opportunities. Alternate
-                // zombies and chunks when both are due, even under sustained movement traffic.
-                if (!chunkDue && gameplay && cycleTick != null && System.nanoTime() - nextZombieExchange >= 0) {
-                    long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
-                    var report = awaitContent(world::zombieReport, input, output, generation, ownerDeadline);
-                    report.write(new DataOutputStream(bytes));
-                    long sentAt = System.nanoTime();
-                    if (actorControl == Wire.ActorControl.ALIFE) {
-                        var result = ObservationWire.Exchange.read(contentExchange(input, output, generation,
-                                OBSERVE_EXCHANGE, OBSERVE_RESULT, bytes.toByteArray()));
-                        awaitContent(() -> { world.applyObservation(result, generation, sentAt); return null; },
-                                input, output, generation, ownerDeadline);
-                    } else {
-                        var result = ZombieWire.Result.read(contentExchange(input, output, generation,
-                                ZOMBIE_EXCHANGE, ZOMBIE_RESULT, bytes.toByteArray()));
-                        awaitContent(() -> { world.applyZombies(result, sentAt); return null; },
-                                input, output, generation, ownerDeadline);
-                    }
-                    nextZombieExchange = sentAt + TimeUnit.MILLISECONDS.toNanos(200);
-                    chunkDue = true;
-                } else {
-                    world.query().write(new DataOutputStream(bytes));
-                    var response = contentExchange(input, output, generation, WORLD_CHUNK, WORLD_CHUNK_STATE, bytes.toByteArray());
-                    boolean completedSweep = awaitContent(() -> world.apply(response), input, output, generation,
-                            world.sweepStarted() + config.worldTimeout().toNanos());
-                    chunkDue = false;
-                    if (completedSweep) {
-                        bytes.reset();
-                        new DataOutputStream(bytes).writeShort(actor.baseline().onlineId());
-                        var clock = contentExchange(input, output, generation, WORLD_TIME, WORLD_TIME_STATE, bytes.toByteArray());
-                        awaitContent(() -> { world.applyClock(clock); return null; }, input, output, generation,
-                                world.sweepStarted() + config.worldTimeout().toNanos());
-                    }
-                }
-                if (world.ready() && !worldReady) {
-                    worldReady = true;
-                    awaitContent(() -> { world.startCycles(gameplay, config); return null; }, input, output, generation,
-                            world.sweepStarted() + config.worldTimeout().toNanos());
-                    cycleTick = nativeOwner.scheduleWithFixedDelay(() -> {
-                        try {
-                            world.tickCycles();
-                        } catch (IOException error) {
-                            throw new UncheckedIOException(error);
-                        }
-                    }, 0, 50, TimeUnit.MILLISECONDS);
-                    finish = System.nanoTime() + config.hold().toNanos();
-                }
-                if (System.nanoTime() - world.sweepStarted() > config.worldTimeout().toNanos()) {
-                    throw new IOException("Companion world synchronization deadline exceeded");
-                }
-            } else {
-                if (persistent && System.nanoTime() - worldDeadline >= 0) throw new IOException("Companion actor admission deadline exceeded");
-                Thread.sleep(100);
             }
+            if (!allReady && slots.stream().allMatch(slot -> slot.cycle != null)) {
+                allReady = true;
+                finish = System.nanoTime() + config.hold().toNanos();
+                if (count > 1) LoginSession.event("COMPANION_ROSTER_READY", Integer.toString(count));
+            }
+            if (persistent && slots.stream().anyMatch(slot -> slot.world == null) && System.nanoTime() - worldDeadline >= 0) {
+                throw new IOException("Companion actor admission deadline exceeded");
+            }
+            if (!working) Thread.sleep(100);
         }
-        checkCycleTick();
-        if (cycleTick != null) cycleTick.cancel(false);
+        for (var slot : slots) {
+            checkCycleTick(slot);
+            if (slot.cycle != null) slot.cycle.cancel(false);
+        }
         arm(2_000);
         exchange(input, output, generation, nextRequest++, CLOSE, CLOSED);
         LoginSession.event("COMPANION_CLOSED");
     }
 
-    private void checkCycleTick() throws IOException, InterruptedException {
-        if (cycleTick == null || !cycleTick.isDone()) return;
+    private void pollActor(ActorSlot slot, DataInputStream input, DataOutputStream output, Wire.ActorControl control,
+                           long worldDeadline) throws IOException, InterruptedException {
+        arm(Wire.HEARTBEAT_MS);
+        var state = acquire(input, output, slot.generation, nextRequest++, control);
+        arm(Wire.IDLE_MS);
+        if (state.status() == Wire.ActorStatus.UNAVAILABLE) {
+            throw new IOException("The dedicated server could not admit companion slot " + slot.index);
+        }
+        var body = state.baseline();
+        if (body != null && !config.apiKey().id().equals(body.keyId())) {
+            throw new IOException("The companion actor does not belong to the configured API key");
+        }
+        if (!state.equals(slot.actor)) {
+            if (slot.world != null) throw new IOException("Companion actor lease changed for slot " + slot.index);
+            if (body == null) {
+                LoginSession.event("COMPANION_ACTOR_WAITING", "slot=" + slot.index);
+            } else {
+                LoginSession.event("COMPANION_ACTOR_ADMITTED", Short.toString(body.onlineId()), body.name(),
+                        Float.toString(body.x()), Float.toString(body.y()), Float.toString(body.z()), "slot=" + slot.index);
+                var bytes = new ByteArrayOutputStream();
+                new DataOutputStream(bytes).writeShort(body.onlineId());
+                var baseline = contentExchange(input, output, slot.generation, WORLD_BOOTSTRAP, WORLD_BASELINE, bytes.toByteArray());
+                var primary = slot.index == 0 ? null : slots.getFirst().world;
+                slot.world = awaitContent(() -> new CompanionWorldSession(body, slot.generation, baseline, slot.index, primary),
+                        input, output, slot.generation, worldDeadline);
+            }
+            slot.actor = state;
+        }
+        long delay = body == null ? 1_000 : Wire.HEARTBEAT_MS;
+        slot.nextPoll = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay);
+    }
+
+    private void pumpActor(ActorSlot slot, DataInputStream input, DataOutputStream output, boolean gameplay)
+            throws IOException, InterruptedException {
+        var world = slot.world;
+        long generation = slot.generation;
+        var bytes = new ByteArrayOutputStream();
+        var movement = world.pendingMovement();
+        if (movement != null) {
+            movement.write(new DataOutputStream(bytes));
+            var result = Wire.MovementResult.read(contentExchange(input, output, generation, ACTOR_MOVEMENT,
+                    ACTOR_MOVEMENT_RESULT, bytes.toByteArray()));
+            awaitContent(() -> { world.confirmMovement(result); return null; }, input, output, generation,
+                    world.sweepStarted() + config.worldTimeout().toNanos());
+            bytes.reset();
+        }
+        var door = world.pendingDoor();
+        if (door != null) {
+            door.write(new DataOutputStream(bytes));
+            var result = contentExchange(input, output, generation, ACTOR_DOOR, ACTOR_DOOR_RESULT, bytes.toByteArray());
+            byte[] state = result.readNBytes(Wire.DOOR_STATE_BYTES + 1);
+            awaitContent(() -> { world.confirmDoor(state); return null; }, input, output, generation,
+                    world.sweepStarted() + config.worldTimeout().toNanos());
+            bytes.reset();
+        }
+        if (world.hasQueuedAction()) {
+            long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
+            var action = awaitContent(world::dispatchAction, input, output, generation, ownerDeadline);
+            if (action != null) {
+                action.write(new DataOutputStream(bytes));
+                var result = ActionWire.Result.read(contentExchange(input, output, generation,
+                        ACTOR_ACTION, ACTOR_ACTION_RESULT, bytes.toByteArray()));
+                awaitContent(() -> { world.confirmAction(action, result); return null; }, input, output, generation, ownerDeadline);
+                bytes.reset();
+            }
+        }
+        if (world.hasQueuedSelfCare()) {
+            long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
+            SelfCareWire.Request care = awaitContent(world::dispatchSelfCare, input, output, generation,
+                    ownerDeadline);
+            if (care != null) {
+                SelfCareWire.Result result = exchangeSelfCare(input, output, generation, care);
+                awaitContent(() -> { world.confirmSelfCare(care, result); return null; }, input, output,
+                        generation, ownerDeadline);
+                bytes.reset();
+            }
+        }
+        if (world.hasQueuedContainer()) {
+            long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
+            var container = awaitContent(world::dispatchContainer, input, output, generation, ownerDeadline);
+            if (container != null) {
+                container.write(new DataOutputStream(bytes));
+                var result = ContainerActionWire.Result.read(contentExchange(input, output, generation,
+                        ACTOR_CONTAINER, ACTOR_CONTAINER_RESULT, bytes.toByteArray()));
+                awaitContent(() -> { world.confirmContainer(container, result); return null; },
+                        input, output, generation, ownerDeadline);
+                bytes.reset();
+            }
+        }
+        if (world.hasQueuedFirearm()) {
+            long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
+            FirearmWire.Request firearm = awaitContent(world::dispatchFirearm, input, output, generation,
+                    ownerDeadline);
+            if (firearm != null) {
+                firearm.write(new DataOutputStream(bytes));
+                var result = FirearmWire.Result.read(contentExchange(input, output, generation,
+                        ACTOR_FIREARM, ACTOR_FIREARM_RESULT, bytes.toByteArray()));
+                awaitContent(() -> { world.confirmFirearm(firearm, result); return null; },
+                        input, output, generation, ownerDeadline);
+                bytes.reset();
+            }
+        }
+        if (world.hasQueuedMelee()) {
+            long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
+            var melee = awaitContent(world::dispatchMelee, input, output, generation, ownerDeadline);
+            if (melee != null) {
+                melee.write(new DataOutputStream(bytes));
+                var reply = contentExchange(input, output, generation, ACTOR_MELEE,
+                        ACTOR_MELEE_RESULT, bytes.toByteArray());
+                int accepted = reply.readUnsignedByte();
+                Wire.requireEnd(reply);
+                if (accepted > 1) throw new IOException("Invalid companion melee result");
+                awaitContent(() -> { world.confirmMelee(melee, accepted == 1); return null; },
+                        input, output, generation, ownerDeadline);
+                bytes.reset();
+            }
+        }
+        var mod = world.pendingMod();
+        if (mod != null) {
+            mod.write(new DataOutputStream(bytes));
+            var result = ModWire.Result.read(contentExchange(input, output, generation, MOD_COMMAND, MOD_RESULT, bytes.toByteArray()));
+            awaitContent(() -> { world.confirmMod(mod, result); return null; }, input, output, generation,
+                    world.sweepStarted() + config.worldTimeout().toNanos());
+            bytes.reset();
+        }
+        // At most one background exchange between movement opportunities. Alternate
+        // zombies and chunks when both are due, even under sustained movement traffic.
+        if (!slot.chunkDue && gameplay && slot.cycle != null && System.nanoTime() - slot.nextZombieExchange >= 0) {
+            long ownerDeadline = world.sweepStarted() + config.worldTimeout().toNanos();
+            var report = awaitContent(world::zombieReport, input, output, generation, ownerDeadline);
+            report.write(new DataOutputStream(bytes));
+            long sentAt = System.nanoTime();
+            if (config.behavior() == CompanionBehavior.ALIFE) {
+                var result = ObservationWire.Exchange.read(contentExchange(input, output, generation,
+                        OBSERVE_EXCHANGE, OBSERVE_RESULT, bytes.toByteArray()));
+                awaitContent(() -> { world.applyObservation(result, generation, sentAt); return null; },
+                        input, output, generation, ownerDeadline);
+            } else {
+                var result = ZombieWire.Result.read(contentExchange(input, output, generation,
+                        ZOMBIE_EXCHANGE, ZOMBIE_RESULT, bytes.toByteArray()));
+                awaitContent(() -> { world.applyZombies(result, sentAt); return null; },
+                        input, output, generation, ownerDeadline);
+            }
+            slot.nextZombieExchange = sentAt + TimeUnit.MILLISECONDS.toNanos(200);
+            slot.chunkDue = true;
+        } else {
+            world.query().write(new DataOutputStream(bytes));
+            var response = contentExchange(input, output, generation, WORLD_CHUNK, WORLD_CHUNK_STATE, bytes.toByteArray());
+            boolean completedSweep = awaitContent(() -> world.apply(response), input, output, generation,
+                    world.sweepStarted() + config.worldTimeout().toNanos());
+            slot.chunkDue = false;
+            if (completedSweep) {
+                bytes.reset();
+                new DataOutputStream(bytes).writeShort(slot.actor.baseline().onlineId());
+                var clock = contentExchange(input, output, generation, WORLD_TIME, WORLD_TIME_STATE, bytes.toByteArray());
+                awaitContent(() -> { world.applyClock(clock); return null; }, input, output, generation,
+                        world.sweepStarted() + config.worldTimeout().toNanos());
+            }
+        }
+    }
+
+    private void startCycles(ActorSlot slot, DataInputStream input, DataOutputStream output, boolean gameplay,
+                             boolean roster) throws IOException, InterruptedException {
+        var world = slot.world;
+        awaitContent(() -> { world.startCycles(gameplay, config, roster); return null; }, input, output, slot.generation,
+                world.sweepStarted() + config.worldTimeout().toNanos());
+        slot.cycle = nativeOwner.scheduleWithFixedDelay(() -> {
+            try {
+                world.tickCycles();
+            } catch (IOException error) {
+                throw new UncheckedIOException(error);
+            }
+        }, 0, 50, TimeUnit.MILLISECONDS);
+    }
+
+    private void checkCycleTick(ActorSlot slot) throws IOException, InterruptedException {
+        if (slot.cycle == null || !slot.cycle.isDone()) return;
         try {
-            cycleTick.get();
+            slot.cycle.get();
         } catch (ExecutionException failure) {
-            throw new IOException("Native companion cycle failed", failure.getCause());
+            throw new IOException("Native companion cycle failed for slot " + slot.index, failure.getCause());
         }
     }
 

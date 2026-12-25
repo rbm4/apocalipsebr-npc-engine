@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -40,6 +41,9 @@ public final class WorldStream implements AutoCloseable {
     private final IsoChunkMap map;
     private Position center;
     private final boolean fullWindow;
+    private final int slot;
+    private final List<WorldStream> views;
+    private final Set<IsoChunk> published;
     private final Map<Position, Transfer> window = new LinkedHashMap<>();
     private final List<Deferred> deferred = new ArrayList<>();
     private final Map<IsoDoor, DoorUpdate> doorUpdates = new IdentityHashMap<>();
@@ -48,19 +52,34 @@ public final class WorldStream implements AutoCloseable {
     private boolean ready;
 
     public WorldStream(int tileX, int tileY, boolean fullWindow) throws IOException {
+        this(tileX, tileY, fullWindow, 0, null);
+    }
+
+    public WorldStream(int tileX, int tileY, boolean fullWindow, int slot, WorldStream primary) throws IOException {
         this.fullWindow = fullWindow;
+        this.slot = slot;
+        views = primary == null ? new ArrayList<>() : primary.views;
+        published = primary == null ? Collections.newSetFromMap(new IdentityHashMap<>()) : primary.published;
         center = Position.atTile(tileX, tileY);
         int radius = fullWindow ? IsoChunkMap.chunkGridWidth / 2 : 1;
         if (center.x() < Short.MIN_VALUE + radius || center.x() > Short.MAX_VALUE - radius
                 || center.y() < Short.MIN_VALUE + radius || center.y() > Short.MAX_VALUE - radius) {
             throw new IOException("Character position is outside the chunk-state protocol range");
         }
-        cell = WorldBootstrap.initialize(center.x(), center.y());
-        if (fullWindow) {
+        cell = primary == null ? WorldBootstrap.initialize(center.x(), center.y()) : primary.cell;
+        if (fullWindow && primary == null) {
             PersistentOutfits.instance.init();
             GameEntityManager.Init(IsoWorld.getWorldVersion());
         }
-        map = cell.getChunkMap(0);
+        map = cell.getChunkMap(slot);
+        map.worldX = center.x();
+        map.worldY = center.y();
+        map.ignore = false;
+        if (slot != 0) {
+            map.SwapChunkBuffers();
+            zombie.characters.IsoPlayer.numPlayers = Math.max(zombie.characters.IsoPlayer.numPlayers, slot + 1);
+        }
+        views.add(this);
         window.put(center, new Transfer(center));
         for (int dy = -radius; dy <= radius; dy++) {
             for (int dx = -radius; dx <= radius; dx++) {
@@ -265,6 +284,21 @@ public final class WorldStream implements AutoCloseable {
     public void applyCompanionSnapshot(int x, int y, String digest, byte[] compressed, byte[] objects) throws IOException {
         var transfer = window.get(new Position(x, y));
         if (transfer == null) throw new IOException("Snapshot outside local view");
+        for (var view : views) {
+            var shared = view.window.get(transfer.position);
+            if (shared != null && shared.chunk != null && digest.equals(shared.digest)) {
+                if (transfer.chunk != shared.chunk) {
+                    if (transfer.chunk != null) unload(transfer.chunk);
+                    install(transfer, shared.chunk);
+                }
+                transfer.digest = digest;
+                transfer.companionObjects = shared.companionObjects;
+                transfer.objectBaseline = shared.objectBaseline;
+                transfer.missing = false;
+                completeCompanionWindow();
+                return;
+            }
+        }
         byte[] data;
         try {
             data = inflate(compressed);
@@ -278,16 +312,19 @@ public final class WorldStream implements AutoCloseable {
         if (chunk == null) throw new IOException("Native chunk decode failed at " + transfer.position);
         boolean replacing = transfer.chunk != null;
         var oldDoors = ready && replacing ? doors(transfer.chunk) : Map.<DoorKey, Boolean>of();
-        if (transfer.chunk != null) {
-            doorUpdates.clear();
-            unload(transfer.chunk);
+        for (var view : views) {
+            var shared = view.window.get(transfer.position);
+            if (shared == null || (shared != transfer && shared.chunk == null)) continue;
+            view.doorUpdates.clear();
+            if (shared.chunk != null) view.unload(shared.chunk);
+            view.install(shared, chunk);
+            shared.digest = digest;
+            shared.missing = false;
+            shared.companionObjects = objects;
+            shared.objectBaseline = false;
         }
-        install(transfer, chunk);
-        transfer.missing = false;
-        transfer.companionObjects = objects;
-        if (ready) {
-            chunk.loadInMainThread();
-            applyCompanionObjects(transfer);
+        if (views.stream().anyMatch(view -> view.ready)) {
+            publishChunk(transfer);
             for (var door : doors(chunk).entrySet()) {
                 Boolean before = oldDoors.get(door.getKey());
                 if (before != null && !before.equals(door.getValue())) {
@@ -299,8 +336,8 @@ public final class WorldStream implements AutoCloseable {
             else LoginSession.event("CHUNK_LOADED", x + " " + y + " " + data.length);
         } else {
             LoginSession.event("CHUNK_LOADED", x + " " + y + " " + data.length);
-            completeCompanionWindow();
         }
+        completeCompanionWindow();
     }
 
     public void applyCompanionMissing(int x, int y) throws IOException {
@@ -380,12 +417,21 @@ public final class WorldStream implements AutoCloseable {
         });
     }
 
+    private void publishChunk(Transfer transfer) throws IOException {
+        if (published.add(transfer.chunk)) transfer.chunk.loadInMainThread();
+        applyCompanionObjects(transfer);
+        for (var view : views) {
+            var shared = view.window.get(transfer.position);
+            if (shared != null && shared.chunk == transfer.chunk) {
+                shared.objectBaseline = transfer.objectBaseline;
+                shared.companionObjects = null;
+            }
+        }
+    }
+
     private void publishReady() throws IOException {
         for (var transfer : window.values()) {
-            if (transfer.chunk != null) {
-                transfer.chunk.loadInMainThread();
-                applyCompanionObjects(transfer);
-            }
+            if (transfer.chunk != null) publishChunk(transfer);
         }
         ready = true;
         for (var update : deferred) {
@@ -535,11 +581,13 @@ public final class WorldStream implements AutoCloseable {
             doorUpdates.clear();
             window.clear();
         } finally {
-            WorldReuserThread.instance.stop();
-            if (fullWindow) {
-                GameEntityManager.Reset();
+            views.remove(this);
+            if (slot == 0) {
+                WorldReuserThread.instance.stop();
+                if (fullWindow) GameEntityManager.Reset();
+                IsoWorld.instance.currentCell = null;
+                zombie.characters.IsoPlayer.numPlayers = 1;
             }
-            IsoWorld.instance.currentCell = null;
         }
     }
 
@@ -548,7 +596,10 @@ public final class WorldStream implements AutoCloseable {
         int index = (chunk.wy - map.getWorldYMin()) * IsoChunkMap.chunkGridWidth + chunk.wx - map.getWorldXMin();
         chunks[index] = null;
         chunk.refs.remove(map);
-        chunk.resetForStore();
+        if (chunk.refs.isEmpty()) {
+            published.remove(chunk);
+            chunk.resetForStore();
+        }
     }
 
     private record Position(int x, int y) {
@@ -567,6 +618,7 @@ public final class WorldStream implements AutoCloseable {
         private boolean missing;
         private boolean objectBaseline;
         private byte[] companionObjects;
+        private String digest;
         private IsoChunk chunk;
 
         private Transfer(Position position) { this.position = position; }

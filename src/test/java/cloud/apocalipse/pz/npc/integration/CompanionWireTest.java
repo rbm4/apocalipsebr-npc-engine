@@ -18,7 +18,7 @@ class CompanionWireTest {
     private static final Wire.ApiKey EXAMPLE_KEY = new Wire.ApiKey("example", "A".repeat(43));
 
     static byte[] goldenHello() throws IOException {
-        try (var input = CompanionWireTest.class.getResourceAsStream("/companion/hello-v23.hex")) {
+        try (var input = CompanionWireTest.class.getResourceAsStream("/companion/hello-v24.hex")) {
             assertNotNull(input);
             return HexFormat.of().parseHex(new String(input.readAllBytes(), StandardCharsets.US_ASCII)
                     .replaceAll("\\s", ""));

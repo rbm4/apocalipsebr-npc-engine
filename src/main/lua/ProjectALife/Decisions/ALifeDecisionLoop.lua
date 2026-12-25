@@ -198,10 +198,15 @@ end
 
 Decisions.followGap = 1.8
 Decisions.followHold = 2.2
-function Decisions.followTarget(shell, spot)
+function Decisions.followTarget(shell, spot, slot)
     if spot == nil or shell == nil then return spot end
     local sx, sy, sz = shell:getX(), shell:getY(), shell:getZ()
     if math.abs(sz - (tonumber(spot.z) or sz)) > 0.5 then return spot end
+    if slot ~= nil and spot.direction ~= nil then
+        local point = ProjectALife.ModuleLeader.formationPoint(spot, slot)
+        if (sx - point.x)^2 + (sy - point.y)^2 <= 1 then point.close = true end
+        return point
+    end
     local dx, dy = sx - spot.x, sy - spot.y
     local distance = math.sqrt(dx * dx + dy * dy)
     if distance <= Decisions.followHold then
@@ -212,7 +217,13 @@ function Decisions.followTarget(shell, spot)
 end
 
 local function orderedTarget(order, shell)
-    if order.kind == "follow" then return Decisions.followTarget(shell, positionOf(order.player)) end
+    if order.kind == "follow" then
+        local spot = positionOf(order.player)
+        if spot ~= nil and order.formationSlot ~= nil then
+            spot.direction = order.player:getDirectionAngleRadians()
+        end
+        return Decisions.followTarget(shell, spot, order.formationSlot)
+    end
     if order.kind == "patrol" and order.anchor ~= nil then
         local target = randomTarget(shell, 6)
         return {
@@ -1362,6 +1373,8 @@ local function decideInternal(actor, shell, now)
         setActivity = setActivity,
         startMovement = startMovement,
         orderedTarget = orderedTarget,
+        activityHaven = Decisions.adapters.activityHaven,
+        activityOutdoor = Decisions.adapters.activityOutdoor,
     }
 
     if followLocked then
@@ -2597,6 +2610,7 @@ function Decisions.setOrder(uid, generation, order)
     Decisions.orders[uid] = {
         kind = order.kind,
         player = order.player,
+        formationSlot = order.formationSlot,
         anchor = order.anchor,
         generation = generation,
         untilMs = tonumber(order.untilMs),

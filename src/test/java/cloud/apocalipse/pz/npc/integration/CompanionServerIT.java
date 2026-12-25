@@ -57,6 +57,7 @@ class CompanionServerIT {
     private int backendPort;
     private int gamePort;
     private boolean cycleFixture;
+    private int companionSlots = 1;
     private boolean threatFixture;
     private boolean routeDoorFixture;
     private boolean gaitFixture;
@@ -231,6 +232,159 @@ class CompanionServerIT {
     @Test
     void bundledALifeDecisionLoopMovesAnAdmittedCompanion() throws Exception {
         verifyALifeCompanionRules();
+    }
+
+    @Test
+    void bundledALifeMovesTwoPlayerSlotsOnOneConnection() throws Exception {
+        companionSlots = 2;
+        orderFixture = true;
+        prepare();
+        Path trace = run.resolve("alife-roster.log");
+        try (var server = server("server", firstKey, secondKey, "11415,6878,0", "11416,6876,0");
+             var ingress = awaitIngress(server)) {
+            ingress.enableSelectiveMovementBlock();
+            try (var host = bot("alife-roster", firstKey, "engine", 180, LOOPBACK, "alife")) {
+                host.await("NPC_EVENT COMPANION_ROSTER_READY 2", SESSION);
+                var actors = Files.readAllLines(trace).stream().filter(line -> line.startsWith(ACTOR_ADMITTED))
+                        .map(line -> line.substring(ACTOR_ADMITTED.length()).split(" ")).toList();
+                assertEquals(2, actors.size());
+                assertNotEquals(actors.get(0)[0], actors.get(1)[0]);
+                assertNotEquals(actors.get(0)[1], actors.get(1)[1]);
+                assertEquals("slot=0", actors.get(0)[5]);
+                assertEquals("slot=1", actors.get(1)[5]);
+                String leader = actors.get(0)[0];
+                String follower = actors.get(1)[0];
+                host.await("NPC_EVENT ALIFE_STATE movement follow actor=" + follower, SESSION);
+                awaitRosterTrace(trace, events -> movingAfter(events, leader, 0) && movingAfter(events, follower, 0),
+                        "both companions to move on the server");
+
+                int separationStart = Files.readAllLines(trace).size();
+                ingress.blockMovementFor(Short.parseShort(follower));
+                // The scavenger can take longer open-ground routes than area patrol.
+                String control = host.awaitEventLine("NPC_EVENT ALIFE_CONTROL_READY ", SESSION)
+                        .substring("NPC_EVENT ALIFE_CONTROL_READY ".length());
+                host.command("profile scavenger");
+                host.await("NPC_EVENT ALIFE_CONTROL_APPLIED " + control + " profile", SESSION);
+                var separated = awaitRosterTrace(trace, events -> {
+                    String correction = "NPC_EVENT COMPANION_MOVEMENT_CORRECTED " + follower + " ";
+                    String hold = "NPC_EVENT ALIFE_STATE idle hold_position actor=" + leader;
+                    var phase = events.subList(Math.min(separationStart, events.size()), events.size());
+                    var lead = lastRosterPosition(events, leader);
+                    var tail = lastRosterPosition(events, follower);
+                    return lead != null && tail != null && lead.distance(tail) > 9
+                            && phase.stream().anyMatch(line -> line.startsWith(correction))
+                            && phase.reversed().stream().filter(line -> line.startsWith("NPC_EVENT ALIFE_STATE ")
+                                    && line.endsWith(" actor=" + leader)).findFirst().filter(hold::equals).isPresent();
+                }, "slot 0 to hold after the blocked follower falls behind");
+                var waitingPosition = lastRosterPosition(separated, leader);
+                int releaseAt = separated.size();
+                ingress.releaseMovementBlock();
+
+                var regrouped = awaitRosterTrace(trace, events -> {
+                    var rejoined = regroupIndex(events, follower, waitingPosition, releaseAt);
+                    return rejoined >= 0 && movingAfter(events, leader, rejoined + 1);
+                }, "the follower to return within six tiles and slot 0 to resume moving");
+                int joinedAt = regroupIndex(regrouped, follower, waitingPosition, releaseAt);
+                assertFalse(movingAfter(regrouped.subList(0, joinedAt), leader, releaseAt),
+                        "Slot 0 must stay put until the follower regroups");
+                assertEquals(2L, regrouped.stream().filter(line -> line.startsWith(ACTOR_ADMITTED)).count());
+                assertEquals(1L, regrouped.stream().filter(line -> line.startsWith(AUTHORIZED)).count());
+                assertHealthyALife(host);
+                host.abort();
+            }
+            server.awaitCount("NPC_COMPANION_ACTOR_RELEASED keyId=fixture-one ", 2, SESSION);
+            server.command("quit");
+            assertEquals(0, server.exit(SESSION));
+        }
+    }
+
+    private record RosterPosition(double x, double y, double z, double speed) {
+        double distance(RosterPosition other) {
+            return z == other.z ? Math.hypot(x - other.x, y - other.y) : Double.POSITIVE_INFINITY;
+        }
+
+        static RosterPosition read(String line, String actor) {
+            String accepted = "NPC_EVENT COMPANION_MOVEMENT_ACCEPTED " + actor + " ";
+            String corrected = "NPC_EVENT COMPANION_MOVEMENT_CORRECTED " + actor + " ";
+            if (!line.startsWith(accepted) && !line.startsWith(corrected)) return null;
+            boolean movingSample = line.startsWith(accepted);
+            var fields = line.substring((movingSample ? accepted : corrected).length()).split(" ");
+            return new RosterPosition(Double.parseDouble(fields[0]), Double.parseDouble(fields[1]),
+                    Double.parseDouble(fields[2]), movingSample ? Double.parseDouble(fields[3]) : 0);
+        }
+    }
+
+    @Test
+    void bundledALifeRunsHavenRoutinesOnIsoPlayer() throws Exception {
+        orderFixture = true;
+        prepare();
+        try (var server = server("server", firstKey, secondKey, "11415,6878,0", "11416,6876,0");
+             var ingress = awaitIngress(server);
+             var host = bot("alife-haven", firstKey, "engine", 150, LOOPBACK, "alife")) {
+            String id = host.awaitEventLine(ACTOR_ADMITTED, SESSION).split(" ")[2];
+            String hold = "NPC_EVENT ALIFE_STATE idle hold_position actor=" + id;
+            order(host, "hold", 1);
+            host.await(hold, SESSION);
+
+            String anchor = "11416,6874,0";
+            host.command("routine return_base " + anchor);
+            String started = "NPC_EVENT ALIFE_ROUTINE_STARTED return_base " + anchor;
+            host.await(started, SESSION);
+            host.await("NPC_EVENT ALIFE_STATE movement activity_haven actor=" + id, SESSION);
+            String arrived = "NPC_EVENT ALIFE_STATE idle haven_arrived actor=" + id;
+            host.await(arrived, SESSION);
+            var trace = Files.readAllLines(run.resolve("alife-haven.log"));
+            var approach = trace.subList(trace.indexOf(started), trace.indexOf(arrived));
+            assertTrue(movingAfter(approach, id, 0));
+            var lastStep = lastRosterPosition(approach, id);
+            assertNotNull(lastStep);
+            assertTrue(lastStep.distance(new RosterPosition(11416.5, 6874.5, 0, 0)) <= 2.5,
+                    "The server must accept the companion's arrival inside the haven radius");
+
+            host.command("routine haven_idle " + anchor);
+            host.await("NPC_EVENT ALIFE_ROUTINE_STARTED haven_idle " + anchor, SESSION);
+            host.await("NPC_EVENT ALIFE_STATE idle haven_idle actor=" + id, SESSION);
+            order(host, "hold", 2);
+            host.awaitCount(hold, 2, SESSION);
+            host.command("status");
+            host.await("routine=none routineResult=cancelled", SESSION);
+            assertHealthyALife(host);
+            host.abort();
+            server.await("NPC_COMPANION_ACTOR_RELEASED keyId=fixture-one", SESSION);
+            finishActionServer(server);
+        }
+    }
+
+    private static RosterPosition lastRosterPosition(List<String> events, String actor) {
+        for (int index = events.size() - 1; index >= 0; index--) {
+            var sample = RosterPosition.read(events.get(index), actor);
+            if (sample != null) return sample;
+        }
+        return null;
+    }
+
+    private static boolean movingAfter(List<String> events, String actor, int index) {
+        return events.stream().skip(index).map(line -> RosterPosition.read(line, actor))
+                .anyMatch(sample -> sample != null && sample.speed() > 0);
+    }
+
+    private static int regroupIndex(List<String> events, String follower, RosterPosition leader, int start) {
+        for (int index = start; index < events.size(); index++) {
+            var sample = RosterPosition.read(events.get(index), follower);
+            if (sample != null && sample.speed() > 0 && sample.distance(leader) <= 6) return index;
+        }
+        return -1;
+    }
+
+    private static List<String> awaitRosterTrace(Path trace, java.util.function.Predicate<List<String>> expected,
+                                                 String finding) throws Exception {
+        long deadline = System.nanoTime() + SESSION.toNanos();
+        do {
+            var events = Files.readAllLines(trace);
+            if (expected.test(events)) return events;
+            Thread.sleep(100);
+        } while (System.nanoTime() < deadline);
+        return fail("Timed out waiting for " + finding + " in " + trace);
     }
 
     @Test
@@ -730,6 +884,28 @@ class CompanionServerIT {
     private Child actionServer(String name) throws Exception {
         actionServerLog = name;
         return server(name, firstKey, secondKey, "11423,6874,0", "11370,6874,0");
+    }
+
+    @Test
+    void bundledALifeBoardsOneWindowWithOwnedMaterials() throws Exception {
+        prepareActionFixture();
+        try (var server = actionServer("server"); var ingress = awaitIngress(server);
+             var host = actionHost("alife-fortify")) {
+            bindHeldActor(server, host);
+            String anchor = action(server, "fortify-setup", "FORTIFY_READY");
+            host.command("routine fortify " + anchor);
+            host.await("NPC_EVENT ALIFE_OUTDOOR_RESULT fortify failed", SESSION);
+            assertEquals("0 true true false true", action(server, "fortify-state", "FORTIFY_STATE"));
+
+            action(server, "fortify-stock", "FORTIFY_STOCKED");
+            host.command("routine fortify " + anchor);
+            host.await("NPC_EVENT ALIFE_OUTDOOR_RESULT fortify built", SESSION);
+            assertEquals("1 false false false true", action(server, "fortify-state", "FORTIFY_STATE"));
+            assertHealthyALife(host);
+            host.abort();
+            server.await("NPC_COMPANION_ACTOR_RELEASED keyId=fixture-one", SESSION);
+            finishActionServer(server);
+        }
     }
 
     @Test
@@ -1861,6 +2037,7 @@ class CompanionServerIT {
                 "NPC_COMPANION_API_KEY", credential(key), "NPC_CACHE_DIR", run.resolve("companion-content-cache").toString(),
                 "NPC_COMPANION_BEHAVIOR", behavior));
         if (orderFixture || alifeActionsFixture) environment.put("NPC_ALIFE_CONSOLE", "true");
+        environment.put("NPC_COMPANION_SLOTS", Integer.toString(companionSlots));
         return child(name, command, environment);
     }
 

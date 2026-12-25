@@ -1121,6 +1121,280 @@ class ALifeLuaTest {
                 """, "follow-and-profile-test"));
     }
 
+    @Test void scavengerProfileStartsMovementWithinTheHeadlessRouteLimit() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local brain = create("scavenger-fixture", 100,100,0,{
+                    start = function(x,y,z)
+                        assert((x-100)^2+(y-100)^2 <= 24^2 and z == 0)
+                        return true
+                    end,
+                    status = function() return "running" end,
+                    cancel = function() return true end,
+                })
+                assert(brain.profile("scavenger"))
+                assert(brain.tick(1000, observed(100,100,0,1), 5).intent == "collect_supplies")
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "scavenger-formation-roster-profile"));
+    }
+
+    @Test void formationFollowersRegroupUsingTheirOwnRoutes() throws Exception {
+        var left = formationFollower(1);
+        var right = formationFollower(2);
+        assertEquals(-1.5, left.evaluate("return acquire(2100) - 100", "left-slot"));
+        assertEquals(1.5, right.evaluate("return acquire(2100) - 100", "right-slot"));
+        assertEquals(true, left.evaluate("""
+                assert(separated(3000).intent == "hold_position")
+                assert(cancellations == 1)
+                assert(acquire(3100) == 98.5 and starts == 2)
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "formation-regroup"));
+        assertEquals(true, right.evaluate("""
+                assert(starts == 1 and cancellations == 0 and brain.status().intent == "follow")
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "formation-independent-route"));
+    }
+
+    private ALifeLua formationFollower(int slot) throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local goal
+                starts, cancellations = 0, 0
+                brain = create("follower-%d", 100,100,0,{
+                    start = function(x,y,z) starts=starts+1; goal={x=x,y=y,z=z}; return true end,
+                    status = function() return "running" end,
+                    cancel = function() cancellations=cancellations+1; return true end,
+                })
+                local profile = brain.randomProfile()
+                assert(profile == "patrol" or profile == "scavenger")
+                assert(brain.profile(profile))
+                local team = {slot=%d, size=3, members={}}
+                local outside = {identity="p:4:101", id=4, playerKey="leader", x=120,y=100,z=0,direction=0}
+                function separated(now)
+                    team.members[1] = nil
+                    return brain.tick(now, observed(100,100,0,0.8,{outside}), 5,nil,nil,nil,nil,nil,nil,team)
+                end
+                assert(separated(1000).intent == "hold_position" and starts == 0)
+                function acquire(now)
+                    team.members[1] = {identity="slot:0", alive=true, x=110,y=100,z=0,direction=0}
+                    assert(brain.tick(now, observed(100,100,0,0.8,{outside}), 5,nil,nil,nil,nil,nil,nil,team).intent == "follow")
+                    assert(goal.x == 107.5 and goal.z == 0)
+                    return goal.y
+                end
+                """.formatted(slot, slot), "formation-fixture");
+        return lua;
+    }
+
+    @Test void automaticLeaderWaitsUntilTheConnectionFollowerRegroups() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local cancellations = 0
+                local brain = create("team-leader", 100,100,0,{
+                    start = function() return true end,
+                    status = function() return "running" end,
+                    cancel = function() cancellations=cancellations+1; return true end,
+                })
+                local member = {alive=true, x=103,y=100,z=0}
+                local team = {slot=0, size=2, members={[2]=member}}
+                local function tick(ms)
+                    return brain.tick(ms, observed(100,100,0,1), 5,nil,nil,nil,nil,nil,nil,team)
+                end
+                assert(tick(1000).intent == "patrol")
+                member.x = 112
+                assert(tick(1200).intent == "hold_position" and cancellations == 1)
+                member.x = 108
+                assert(tick(2400).intent == "hold_position")
+                member.x = 105
+                assert(tick(3600).intent == "patrol")
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "connection-leader-regroup"));
+    }
+
+    @Test void dialogueRemembersOnlyDeliveredIntroductionsAcrossReconnect() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local known = {}
+                local callbacks = {
+                    knows=function(key) return known[key] end,
+                    remember=function(key) known[key]=true; return true end,
+                    start=function() return false end,
+                    status=function() return "idle" end,
+                    cancel=function() return true end,
+                }
+                local brain = create("Morgan Reed",100,100,0,callbacks,0,6,0,12,"durable-id")
+                local contact = {identity="p:4:17", playerKey="casey", x=103,y=100,z=0}
+                local sample = observed(100,100,0,1,{contact})
+                assert(brain.talk(sample,"outside") == nil)
+                local first = brain.talk(sample,"casey")
+                assert(first.target == "p:4:17" and first.stance == "neutral")
+                assert(string.find(first.text, "Morgan Reed", 1, true))
+                brain.dialogueResult(false)
+                assert(not known.casey)
+                assert(brain.talk(sample,"casey") ~= nil)
+                assert(brain.dialogueResult(true) and known.casey)
+                local faction = ProjectALife.Catalog.faction("companions")
+                faction.relations.player = "hostile"
+                local warning = brain.talk(sample,"casey")
+                assert(warning.stance == "hostile" or warning.stance == "careful", warning.stance)
+                assert(string.find(warning.text, "Keep your distance", 1, true), warning.text)
+                brain.dialogueResult(false)
+                faction.relations.player = "neutral"
+                brain.close()
+                ProjectALife.ActorRegistry.reset()
+                local next = create("Morgan Ortega",100,100,0,callbacks,2,6,0,14,"durable-id")
+                local reply = next.talk(sample,"casey").text
+                assert(string.find(reply, "Good to see you again", 1, true), reply)
+                next.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "durable-companion-dialogue"));
+    }
+
+    @Test void havenRoutinesUseObservedMovementAndRespectInterruption() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local goal, motion, cancellations = nil, "idle", 0
+                local brain = create("haven-fixture",100,100,0,{
+                    start = function(x,y,z) goal={x=x,y=y,z=z}; motion="running"; return true end,
+                    status = function() return motion end,
+                    cancel = function() motion="idle"; cancellations=cancellations+1; return true end,
+                })
+                local anchor = {x=110,y=100,z=0}
+                assert(not brain.routine("return_base",anchor))
+                brain.tick(1000, observed(100,100,0,1), 5)
+                assert(not brain.routine("fish",anchor))
+                assert(brain.routine("return_base",anchor))
+                local state = brain.tick(1100, observed(100,100,0,1), 5)
+                assert(state.intent == "activity_haven" and state.module == "activity")
+                assert(goal.x == 110 and goal.y == 100 and goal.z == 0)
+                local before = cancellations
+                local partial = observed(102,100,0,1)
+                partial.complete = false
+                brain.tick(1200, partial, 5)
+                assert(cancellations == before + 1 and motion == "idle")
+                assert(brain.tick(1300, observed(102,100,0,1), 5).intent == "activity_haven")
+                motion = "complete"
+                local arrived = false
+                for now=1400,3400,100 do
+                    local state = brain.tick(now, observed(109,100,0,1), 5)
+                    arrived = arrived or state.intent == "haven_arrived"
+                end
+                assert(arrived and brain.status().routineResult == "done")
+                assert(brain.routine("haven_idle",anchor))
+                assert(brain.tick(3500, observed(109,100,0,1), 5).intent == "haven_idle")
+                assert(brain.order("hold", {x=109,y=100,z=0}))
+                assert(brain.tick(3600, observed(109,100,0,1), 5).intent == "hold_position")
+                assert(brain.status().routineResult == "cancelled")
+                brain.close()
+                assert(#caught == 0, table.concat(caught, " | "))
+                return true
+                """, "headless-haven-routines"));
+    }
+
+    @Test void outdoorRoutinesUseTheActivityModuleAndWaitForServerResults() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local result, requested, motion = nil, nil, "idle"
+                local brain = create("outdoor-fixture",100,100,0,{
+                    start=function() motion="running"; return true end,
+                    startExact=function(x,y,z) assert(x==104 and y==100 and z==0); motion="running"; return true end,
+                    status=function() return motion end,
+                    cancel=function() motion="idle"; return true end,
+                    outdoor=function(kind, x, y, z, seq)
+                        assert(x==104 and y==100 and z==0 and seq > 0)
+                        requested=kind
+                        return result or "running"
+                    end,
+                    cancelOutdoor=function() requested=nil end,
+                })
+                local post={x=104,y=100,z=0}
+                brain.tick(1000, observed(100,100,0,1),5)
+                assert(brain.routine("fish",post))
+                local state=brain.tick(1100, observed(100,100,0,1),5)
+                assert(state.intent=="activity_fish" and state.module=="activity" and requested==nil)
+                motion="complete"
+                for now=1200,2600,50 do brain.tick(now, observed(104,100,0,1),5) end
+                assert(requested=="fish" and brain.status().routineResult=="none")
+                result="caught"
+                for now=2650,3300,50 do brain.tick(now, observed(104,100,0,1),5) end
+                assert(brain.status().routineResult=="caught" and requested==nil)
+                result=nil
+                assert(brain.routine("hunt",post))
+                assert(brain.tick(3400, observed(104,100,0,1),5).intent=="hunting" and requested=="hunt")
+                local uncertain=observed(104,100,0,1)
+                uncertain.complete=false
+                brain.tick(3500,uncertain,5)
+                assert(brain.status().routineResult=="interrupted" and requested==nil)
+                brain.close()
+                assert(#caught==0, table.concat(caught, " | "))
+                return true
+                """, "headless-outdoor-routines"));
+    }
+
+    @Test void fortificationUsesTheSurveyedPostAndWaitsForConstructionResult() throws Exception {
+        var lua = runtime();
+        captureProtectedErrors(lua);
+        assertEquals(true, lua.evaluate("""
+                local create = require "HeadlessNPC/DecisionRuntime"
+                local operation, work, motion, survey = nil, nil, "idle", "running"
+                local reply = "running"
+                local brain = create("fortification-fixture",100,100,0,{
+                    start=function() motion="running"; return true end,
+                    startExact=function(x,y,z)
+                        assert(x==103.5 and y==100.5 and z==0)
+                        motion="running"
+                        return true
+                    end,
+                    status=function() return motion end,
+                    cancel=function() motion="idle"; return true end,
+                    outdoor=function(kind, x, y, z, seq)
+                        assert(x==104.5 and y==100.5 and z==0 and seq > 0)
+                        operation = operation or seq
+                        assert(seq==operation)
+                        if kind=="survey" then return survey end
+                        assert(kind=="fortify")
+                        work=kind
+                        return reply
+                    end,
+                    cancelOutdoor=function() work=nil end,
+                })
+                brain.tick(1000, observed(100,100,0,1),5)
+                assert(brain.routine("fortify",{x=104.5,y=100.5,z=0}))
+                assert(brain.tick(1100, observed(100,100,0,1),5).intent=="fortify_survey" and work==nil)
+                survey="window 103 100"
+                assert(brain.tick(1500, observed(100,100,0,1),5).intent=="fortify" and work==nil)
+                motion="complete"
+                for now=1600,2700,50 do brain.tick(now, observed(103.5,100.5,0,1),5) end
+                assert(work=="fortify" and brain.status().routineResult=="none")
+                reply="built"
+                for now=2750,3300,50 do brain.tick(now, observed(103.5,100.5,0,1),5) end
+                assert(brain.status().routineResult=="built" and work==nil)
+                brain.close()
+                assert(#caught==0, table.concat(caught, " | "))
+                return true
+                """, "headless-fortification"));
+    }
+
     @Test void fullLoopCancelsOrdersAndSettlesFailedRoutes() throws Exception {
         var lua = runtime();
         captureProtectedErrors(lua);

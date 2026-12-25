@@ -3,6 +3,7 @@
 require "ProjectALife/Companions/ALifeCompanionNeeds"
 local Needs = ProjectALife.CompanionNeeds
 local Decisions = require "ProjectALife/Decisions/ALifeDecisionLoop"
+local Leader = ProjectALife.ModuleLeader
 require "ProjectALife/Senses/ALifeStealth"
 local Stealth = ProjectALife.Stealth
 local FireManeuver = require "ProjectALife/Behaviours/ALifeFireManeuver"
@@ -25,8 +26,10 @@ roamOverlays.patrolAnchor = nil
 assert(Profiles.register({id="roam", label="Roam", summary="Roams near its home and retreats from threats.",
     mode="roam", roamWhenIdle=true, overlays=roamOverlays}))
 
-return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
+return function(uid, x, y, z, callbacks, worldHours, month, nights, hour, companionId)
+    local social
     local currentNearbyWorld
+    local routine, routineResult, routineSequence = nil, nil, 0
     local observation = {x = x, y = y, z = z, health = 1, endurance = 1, now = 0,
         worldHours = worldHours or 0, month = month, nights = nights or 0, hour = hour or 0, alive = true}
     local threat, contacts = nil, {}
@@ -45,6 +48,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         getX = function(self) return self.x end,
         getY = function(self) return self.y end,
         getZ = function(self) return self.z end,
+        getDirectionAngleRadians = function(self) return self.direction end,
         isDead = function(self) return not self.visible end,
     }
     local data, variables = {ProjectALifeUID = uid, ProjectALifeMaximumHealth = 1}, {}
@@ -165,8 +169,9 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
     end
     Registry.configure({nowMs = now})
     local record = assert(Registry.create({uid = uid, operationId = "headless:" .. uid,
-        fingerprint = uid, profileId = "headless", factionId = "headless", worldPosition = {x=x,y=y,z=z},
-        memory = {behaviorProfile = "patrol", home = {x=x,y=y,z=z}, patrolRadius = 8}}))
+        fingerprint = uid, profileId = "headless", factionId = "companions", worldPosition = {x=x,y=y,z=z},
+        memory = {companionId = companionId, personName = uid,
+            behaviorProfile = "patrol", home = {x=x,y=y,z=z}, patrolRadius = 8}}))
     record = assert(Registry.beginSpawn(uid, record.revision))
     record = assert(Registry.activate(uid, record.revision, record.generation))
     data.ProjectALifeGeneration = record.generation
@@ -176,6 +181,12 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         recoverShell = function() return false end, detachShell = callbacks.cancel}))
     assert(Watchdog.bind(uid, record.generation, shell))
     Decisions.configure({nowMs = now, canAttack = false,
+        activityHaven = function(actor)
+            if routine == nil or actor.memory.activitySeq ~= routine.seq or currentObservation == nil
+                or not currentObservation.complete or currentObservation.z ~= routine.anchor.z then return nil end
+            return {remote=true, depot=routine.anchor}
+        end,
+        activityOutdoor = callbacks.outdoor,
         retreatPace = function(subject, contact, canSprint)
             if not canSprint then return "walk" end
             local dx, dy = contact:getX() - subject:getX(), contact:getY() - subject:getY()
@@ -185,7 +196,8 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             return kind == "zombie" and candidate ~= nil and candidate.visible == true
         end,
         movement = {nowMs = now, begin = begin, cancelPath = callbacks.cancel},
-        programs = {roamLegTiles = 9, roamLegSpreadTiles = 4, roamTetherTiles = 16, loadedAt = callbacks.loadedAt},
+        programs = {roamRadius = 20, roamLegTiles = 9, roamLegSpreadTiles = 4, roamTetherTiles = 16,
+            loadedAt = callbacks.loadedAt},
         perception = {findThreat = function()
             if currentObservation == nil or threat == nil or not threat.visible then return nil end
             local dx, dy = threat.x - observation.x, threat.y - observation.y
@@ -241,7 +253,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         players = function() return {} end,
     })
     -- These modules request capabilities whose authoritative ports are not connected yet.
-    for _, id in ipairs({"healing", "medic", "scavenge", "activity", "search", "fortify", "gunner"}) do
+    for _, id in ipairs({"healing", "medic", "scavenge", "search", "fortify", "gunner"}) do
         ProjectALife.ModuleRegistry.setEnabled(id, false)
     end
     local function applyContacts(sample)
@@ -271,17 +283,39 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         contacts = nextContacts
     end
 
-    local function setOrder(kind, anchor, untilMs, player)
+    local function setOrder(kind, anchor, untilMs, player, source, slot)
         return Decisions.setOrder(uid, record.generation,
-            {kind=kind, anchor=anchor, untilMs=untilMs, player=player, quiet=true})
+            {kind=kind, anchor=anchor, untilMs=untilMs, player=player, quiet=true,
+                formationSlot=slot, source=source})
     end
 
-    local function refreshFollow(sample)
-        if followName == nil then return end
+    local function hasDirectOrder()
+        local order = Decisions.orders[uid]
+        return order ~= nil and order.source ~= "leader"
+    end
+
+    local function refreshFollow(sample, team)
+        local order = Decisions.orders[uid]
+        local automatic = team ~= nil and followName == nil and (order == nil or order.source == "leader")
+        if followName == nil and not automatic then return end
+        if automatic and (firearmPending ~= nil or selfCareWasActive) then return end
         local state = Decisions.states[uid]
         if state ~= nil and state.kind == "retreat" then return end
-        local seen
-        if sample ~= nil then
+        local seen, formationSlot, source
+        if automatic then
+            local kind
+            if sample == nil then
+                kind = "hold"
+            else
+                kind, seen = Leader.connectionOrder(shell, team, order ~= nil and order.kind == "hold")
+            end
+            if kind == nil then
+                Decisions.clearLeaderOrder(uid, record.generation)
+                return
+            end
+            source = "leader"
+            formationSlot = seen ~= nil and team.slot or nil
+        elseif sample ~= nil then
             for _, contact in ipairs(sample.contacts) do
                 if not contact.zombie and contact.playerKey == followName and contact.z == observation.z then
                     seen = contact
@@ -290,24 +324,25 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             end
         end
         if seen == nil then
-            if leader.visible then
+            if leader.visible or (automatic and order == nil) then
+                if not setOrder("hold", {x=observation.x,y=observation.y,z=observation.z}, nil, nil, source) then
+                    return
+                end
                 leader.visible, leaderIdentity = false, nil
-                setOrder("hold", {x=observation.x,y=observation.y,z=observation.z})
             end
             return
         end
-        leader.x, leader.y, leader.z, leader.visible = seen.x, seen.y, seen.z, true
-        local changed = leaderIdentity ~= seen.identity
+        leader.x, leader.y, leader.z, leader.direction, leader.visible = seen.x, seen.y, seen.z, seen.direction, true
+        local changed = leaderIdentity ~= seen.identity or order == nil or order.kind ~= "follow"
         if not changed and state ~= nil and state.intent == "follow" and now() >= nextFollowRetarget then
-            local goal = Decisions.followTarget(shell, seen)
+            local goal = Decisions.followTarget(shell, seen, formationSlot)
             local previous = state.action and state.action.target
             changed = previous ~= nil and (goal.close == true
-                or (goal.x - previous.x)^2 + (goal.y - previous.y)^2 >= 2.25)
+                or goal.z ~= previous.z or (goal.x - previous.x)^2 + (goal.y - previous.y)^2 >= 2.25)
         end
-        if changed then
+        if changed and setOrder("follow", nil, nil, leader, source, formationSlot) then
             leaderIdentity = seen.identity
             nextFollowRetarget = now() + 500
-            setOrder("follow", nil, nil, leader)
         end
     end
     local function cancelFirearmAttempt(attempt)
@@ -333,7 +368,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         return true
     end
     local function bodyUnavailable(sample)
-        return sample == nil or not sample.alive or sample.asleep or sample.onFloor or sample.z ~= z
+        return sample == nil or not sample.alive or sample.asleep or sample.onFloor
     end
     local movementPort = {
         route = function(goal) return begin(record, shell, goal, {exact=true, timeoutMs=12000}) end,
@@ -346,6 +381,34 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
     }
     local worldClues = WorldClues(movementPort, record, shell)
     local scavenger
+
+    local function setRoutine(id, anchor, result)
+        local fresh = Registry.peek(uid)
+        routineSequence = routineSequence + 1
+        local seq = routineSequence
+        if not Registry.updateTransient(uid, fresh.revision, function(actor)
+            actor.memory.activityId = id
+            actor.memory.activitySeq = id ~= nil and seq or nil
+            actor.memory.activityEvent = nil
+            actor.memory.havenVisit = nil
+        end, true) then return false end
+        if callbacks.cancelOutdoor ~= nil then callbacks.cancelOutdoor() end
+        routine = id ~= nil and {id=id, anchor=anchor, seq=seq} or nil
+        routineResult = result
+        return true
+    end
+
+    local function pauseRoutine()
+        if routine ~= nil and (routine.id == "fish" or routine.id == "hunt" or routine.id == "fortify") then
+            setRoutine(nil, nil, "interrupted")
+        end
+        local state = Decisions.states[uid]
+        if state == nil or state.module ~= "activity" then return end
+        if state.action ~= nil and state.action.status == "running" then
+            Ledger.cancelActor(uid, record.generation, "headless_routine_interrupted")
+        end
+        Decisions.states[uid] = nil
+    end
     if callbacks.startExact and callbacks.scavengeNeed and callbacks.requestContainer
         and callbacks.containerResult and callbacks.cancelContainer then
         scavenger = Scavenging({
@@ -589,7 +652,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         return true
     end
     local function firearmPolicy(sample, ageMs)
-        if type(Decisions.orders) == "table" and Decisions.orders[uid] ~= nil then
+        if hasDirectOrder() then
             firearmAimTarget = nil
             firearmWaitingForSample = false
             return false, false
@@ -675,9 +738,19 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
         return id ~= nil, false
     end
     return {
+        talk = function(sample, username)
+            if social == nil then
+                social = require("HeadlessNPC/Social")(uid, companionId, callbacks, shell, function()
+                    return {daysSurvived=observation.nights, hour=observation.hour,
+                        year=1993 + math.floor(observation.nights / 365), month=(observation.month or 6) + 1, day=1}
+                end)
+            end
+            return social.propose(sample, username)
+        end,
+        dialogueResult = function(accepted) return social ~= nil and social.confirm(accepted) end,
         beginFirearm = beginFirearm,
         resolveFirearm = resolveFirearm,
-        tick = function(ms, sample, ageMs, worldHours, month, nights, hour, needs, nearbyWorld)
+        tick = function(ms, sample, ageMs, worldHours, month, nights, hour, needs, nearbyWorld, team)
             currentNearbyWorld = not bodyUnavailable(sample) and nearbyWorld or nil
             needWish = nil
             observation.now = ms
@@ -687,6 +760,9 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             observation.hour = hour or observation.hour
             local previous = currentObservation
             currentObservation, observationAgeMs = sample, ageMs
+            if sample ~= nil and finiteNumber(sample.z) and sample.z == math.floor(sample.z) then
+                z = sample.z
+            end
             local attempt = firearmPending
             if attempt ~= nil then
                 if sample ~= nil and sample.generation ~= attempt.lease then
@@ -710,17 +786,19 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             end
             data.ProjectALifeSneakActive = sample ~= nil and sample.gait == "sneak" or nil
             if sample == nil then
+                pauseRoutine()
                 if scavenger then scavenger.cancel() end
                 worldClues.stop()
                 firearmAimTarget, firearmBlocked = nil, nil
                 firearmWaitingForSample = false
-                refreshFollow(nil)
+                refreshFollow(nil, team)
                 selfCareWasActive = tickSelfCare(nil, false) == true
                 return nil
             end
             observation.x, observation.y, observation.z = sample.x, sample.y, sample.z
             observation.health, observation.endurance, observation.alive = sample.health, sample.endurance, sample.alive
             if bodyUnavailable(sample) then
+                pauseRoutine()
                 if scavenger then scavenger.cancel() end
                 worldClues.stop()
                 firearmAimTarget, firearmBlocked = nil, nil
@@ -737,6 +815,14 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             needWish = Needs.needWish(needs)
             worldClues.observe(currentNearbyWorld)
             if sample ~= previous then applyContacts(sample) end
+            if routine ~= nil then
+                local event = Registry.peek(uid).memory.activityEvent
+                if event ~= nil and event.seq == routine.seq then
+                    setRoutine(nil, nil, event.kind)
+                elseif not sample.complete or threat ~= nil or sample.z ~= routine.anchor.z then
+                    pauseRoutine()
+                end
+            end
             local latestTarget, targetDistance = nearestFirearmTarget(sample)
             if firearmPending ~= nil and firearmPending.kind == "reload"
                 and (not sample.complete or latestTarget == nil or targetDistance <= 2) then
@@ -746,8 +832,8 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
                 and (latestTarget == nil or latestTarget.identity ~= firearmAimTarget) then
                 firearmAimTarget = nil
             end
-            refreshFollow(sample)
-            if type(Decisions.orders) == "table" and Decisions.orders[uid] ~= nil then
+            refreshFollow(sample, team)
+            if hasDirectOrder() then
                 firearmAimTarget = nil
                 firearmWaitingForSample = false
             end
@@ -785,17 +871,21 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             if not skipDecisionTick and selfCareSafe and Decisions.orders[uid] == nil and scavenger then
                 need = callbacks.scavengeNeed(needWish)
             end
-            if need ~= nil or skipDecisionTick or not selfCareSafe or Decisions.orders[uid] ~= nil then
+            if routine ~= nil or need ~= nil or skipDecisionTick or not selfCareSafe or Decisions.orders[uid] ~= nil then
                 worldClues.stop()
             end
             if scavenger then
                 skipDecisionTick = scavenger.tick(ms, sample, currentNearbyWorld, need) or skipDecisionTick
             end
-            if not skipDecisionTick and selfCareSafe and Decisions.orders[uid] == nil and need == nil then
+            if routine == nil and not skipDecisionTick and selfCareSafe and Decisions.orders[uid] == nil and need == nil then
                 skipDecisionTick = worldClues.tick(ms, sample, currentNearbyWorld) or skipDecisionTick
             end
             if not skipDecisionTick then
-                if not sample.complete and threat == nil and followName == nil then return nil end
+                local order = Decisions.orders[uid]
+                if not sample.complete and threat == nil and followName == nil
+                    and (order == nil or order.source ~= "leader") then
+                    return nil
+                end
                 Decisions.tick(1)
             end
             if ProjectALife.ModuleRegistry.lastError ~= nil then error(ProjectALife.ModuleRegistry.lastError) end
@@ -818,8 +908,12 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             Decisions.forget(uid, record.generation, "headless_close")
             Watchdog.unbind(uid, record.generation, "headless_close")
         end,
+        randomProfile = function()
+            local supported = {"patrol", "scavenger"}
+            return supported[ZombRandBetween(1, #supported + 1)]
+        end,
         profile = function(id, anchor)
-            if (id ~= "patrol" and id ~= "roam") or Profiles.get(id) == nil then return false end
+            if (id ~= "patrol" and id ~= "roam" and id ~= "scavenger") or Profiles.get(id) == nil then return false end
             local current = Registry.read(uid)
             return Registry.update(uid, current.revision, function(actor)
                 actor.memory.behaviorProfile = id
@@ -827,7 +921,24 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
                 actor.memory.travelLeg = nil
             end) ~= nil
         end,
+        routine = function(id, anchor)
+            local outdoors = id == "fish" or id == "hunt" or id == "fortify"
+            if (id ~= "return_base" and id ~= "haven_idle" and not outdoors)
+                or (outdoors and callbacks.outdoor == nil) or type(anchor) ~= "table"
+                or not finiteNumber(anchor.x) or not finiteNumber(anchor.y) or anchor.z ~= observation.z
+                or bodyUnavailable(currentObservation) or not currentObservation.complete then return false end
+            if not setRoutine(id, anchor, nil) then return false end
+            worldClues.stop()
+            if scavenger then scavenger.cancel() end
+            retirePendingFirearm("headless_routine_started")
+            followName, leaderIdentity, leader.visible = nil, nil, false
+            return Decisions.clearDirectOrder(uid, record.generation)
+        end,
         order = function(kind, anchor, untilMs, playerKey)
+            if kind == "follow" and (type(playerKey) ~= "string" or playerKey == "") then
+                return false
+            end
+            if routine ~= nil then setRoutine(nil, nil, "cancelled") end
             worldClues.stop()
             if scavenger then scavenger.cancel() end
             if kind ~= "resume" then retirePendingFirearm("headless_order_changed") end
@@ -836,7 +947,6 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             followName, leaderIdentity, leader.visible = nil, nil, false
             if kind == "resume" then return Decisions.clearDirectOrder(uid, record.generation) end
             if kind == "follow" then
-                if type(playerKey) ~= "string" or playerKey == "" then return false end
                 followName = playerKey
                 return setOrder("hold", {x=observation.x,y=observation.y,z=observation.z})
             end
@@ -848,6 +958,7 @@ return function(uid, x, y, z, callbacks, worldHours, month, nights, hour)
             return {active=order and order.kind or "auto", module=state and state.module or "none",
                 kind=state and state.kind or "idle", intent=state and state.intent or "idle",
                 action=state and state.action and state.action.status or "none", needWish=needWish,
+                routine=routine and routine.id or "none", routineResult=routineResult or "none",
                 clueSearches=searches, clueRooms=rooms, soundLeads=sounds}
         end,
     }
